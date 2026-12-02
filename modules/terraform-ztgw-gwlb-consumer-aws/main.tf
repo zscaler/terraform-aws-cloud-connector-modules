@@ -38,6 +38,7 @@ resource "aws_vpc_endpoint" "this" {
   subnet_ids        = [each.value]
 
   tags = merge(
+    var.global_tags,
     var.tags,
     {
       Name        = length(var.endpoint_subnet_ids) > 1 ? "${var.deploy_key}-gwlbe-${each.value}" : "${var.deploy_key}-gwlbe"

@@ -36,8 +36,14 @@ variable "deploy_key" {
 }
 
 variable "tags" {
-  description = "Optional additional tags to assign to all created AWS resources."
   type        = map(string)
+  description = "Optional additional tags to assign to all created AWS resources."
+  default     = {}
+}
+
+variable "global_tags" {
+  type        = map(string)
+  description = "Populate any custom user defined tags from a map syntax. It will be combined with default tags on resources."
   default     = {}
 }
 

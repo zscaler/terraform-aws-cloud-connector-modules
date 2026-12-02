@@ -15,11 +15,11 @@ provider "aws" {
 module "gwlb_consumer" {
   source = "../../../modules/terraform-ztgw-gwlb-consumer-aws"
 
-  vpc_id                   = var.customer_vpc_id
-  endpoint_subnet_ids      = var.endpoint_subnet_ids
-  endpoint_service_name    = var.endpoint_service_name
-  workload_route_table_ids = var.workload_route_table_ids
-  intercept_cidr_block     = var.intercept_cidr_block
-  deploy_key               = var.deploy_key
+  vpc_id                    = var.customer_vpc_id
+  endpoint_subnet_ids       = var.endpoint_subnet_ids
+  endpoint_service_name     = var.endpoint_service_name
+  workload_route_table_ids  = var.workload_route_table_ids
+  intercept_cidr_block      = var.intercept_cidr_block
+  deploy_key                = var.deploy_key
   overwrite_existing_routes = var.overwrite_existing_routes
 }

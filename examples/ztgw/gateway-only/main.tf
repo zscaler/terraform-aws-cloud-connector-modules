@@ -30,6 +30,6 @@ module "ztgw_gateway" {
   availability_zones    = var.availability_zones
   location_name         = var.location_name != null ? var.location_name : "Unified-AWS-${var.aws_region}"
   allowlist_projects    = var.customer_aws_account_ids
-  insecure_skip_verify   = var.insecure_skip_verify
+  insecure_skip_verify  = var.insecure_skip_verify
   auto_activate_pending = var.auto_activate_pending
 }
