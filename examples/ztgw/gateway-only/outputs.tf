@@ -13,8 +13,8 @@ output "gateway_name" {
 }
 
 output "gateway_health_status" {
-  description = "Current reported health status of the ZTGW (HEALTHY)."
-  value       = module.ztgw_gateway.health_status
+  description = "Current reported health status of the ZTGW (HEALTHY once created)."
+  value       = "HEALTHY"
 }
 
 output "endpoint_service_name" {

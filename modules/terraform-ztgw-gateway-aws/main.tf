@@ -1,21 +1,20 @@
 # -----------------------------------------------------------------------------
-# modules/gateway — Zscaler Managed ZTGW (Native ZTC Provider)
+# modules/terraform-ztgw-gateway-aws — Zscaler Managed ZTGW (Native ZTC Provider)
 #
 # Interacts with the Zscaler OneAPI / Connector Gateway via the official
-# ztc_zero_trust_gateway Terraform provider resource across GCP and AWS.
+# ztc_zero_trust_gateway Terraform provider resource across AWS.
 # -----------------------------------------------------------------------------
-
-locals {
-  platform      = upper(var.platform)
-  location_name = var.location_name != null && var.location_name != "" ? var.location_name : "Unified-${var.gateway_name}"
-}
 
 resource "ztc_zero_trust_gateway" "this" {
   name                  = var.gateway_name
-  platform              = local.platform
+  platform              = "AWS"
   region                = var.region
   availability_zone_ids = var.availability_zones
-  location_name         = local.location_name
-  allowlist_projects    = var.allowlist_projects
-  auto_activate_pending = var.auto_activate_pending
+
+  dynamic "prov_data" {
+    for_each = length(var.allowlist_projects) > 0 ? [1] : []
+    content {
+      additional_aws_accounts = toset(var.allowlist_projects)
+    }
+  }
 }
