@@ -1050,7 +1050,7 @@ vanity_domain = "{vanity}"
 cloud         = "{cloud}"
 
 gateway_name  = "{gateway_name}"
-location_name = "Unified-AWS-{region}"
+location_name = "Unified-{gateway_name}"
 insecure_skip_verify = {"true" if insecure_skip_verify else "false"}
 
 availability_zones = {azs_formatted}
