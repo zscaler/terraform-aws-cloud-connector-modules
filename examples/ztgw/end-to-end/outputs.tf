@@ -14,7 +14,7 @@ output "gateway_name" {
 
 output "gateway_health_status" {
   description = "Health status of the AWS ZTGW (HEALTHY once created)."
-  value       = var.deploy_ztgw ? "HEALTHY" : null
+  value       = var.deploy_ztgw ? module.ztgw_gateway[0].health_status : null
 }
 
 output "endpoint_service_name" {

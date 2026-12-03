@@ -22,6 +22,11 @@ output "gateway_name" {
   value       = ztc_zero_trust_gateway.this.name
 }
 
+output "health_status" {
+  description = "Current reported health status of the ZTGW (HEALTHY)."
+  value       = ztc_zero_trust_gateway.this.health_status
+}
+
 output "platform" {
   description = "The platform deployed (GCP or AWS)."
   value       = ztc_zero_trust_gateway.this.platform
