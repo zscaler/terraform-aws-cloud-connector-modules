@@ -168,7 +168,19 @@ def validate_oneapi_credentials(vanity: str, cloud: str, client_id: str, client_
 
 
 def get_active_cloud_dir(interactive: bool = False, target_arg: str = "") -> tuple:
-    return "aws", os.path.join(REPO_ROOT, "end-to-end")
+    mode = "end-to-end"
+    if os.path.exists(CONFIG_CACHE):
+        try:
+            with open(CONFIG_CACHE, "r") as f:
+                c = json.load(f)
+                dmode = str(c.get("deploy_mode", "1"))
+                if dmode == "2":
+                    mode = "gateway-only"
+                elif dmode == "3":
+                    mode = "consumer-brownfield"
+        except Exception:
+            pass
+    return "aws", os.path.join(REPO_ROOT, mode)
 
 
 # --- GCP Discovery -----------------------------------------------------------
@@ -804,7 +816,12 @@ vpcs = {{
 
 
 def configure_aws(client_id, client_secret, vanity, cloud, insecure_skip_verify: bool = False, deploy_mode: str = "1"):
-    target_dir = os.path.join(REPO_ROOT, "examples", "aws", "end-to-end")
+    if deploy_mode == "2":
+        target_dir = os.path.join(REPO_ROOT, "gateway-only")
+    elif deploy_mode == "3":
+        target_dir = os.path.join(REPO_ROOT, "consumer-brownfield")
+    else:
+        target_dir = os.path.join(REPO_ROOT, "end-to-end")
     tfvars_file = os.path.join(target_dir, "terraform.tfvars")
 
     deploy_ztgw = deploy_mode in ("1", "2")
