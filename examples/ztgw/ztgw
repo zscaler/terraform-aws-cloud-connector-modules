@@ -1343,8 +1343,8 @@ def run_terraform(action: str, target_cloud: str = ""):
         if not active_profile:
             active_profile = env.get("AWS_PROFILE", "")
 
-        # Always export fresh live STS temporary credentials if an AWS profile is in use
-        if active_profile and "AWS_ACCESS_KEY_ID" not in env:
+        # When an AWS Profile (SSO) is selected, ALWAYS export fresh live STS credentials
+        if active_profile:
             if not check_and_login_aws_profile(active_profile):
                 print(f"\n{RED}✗ Authentication Error: Cannot proceed with expired AWS SSO session for profile '{active_profile}'.{RESET}", flush=True)
                 print(f"  Please run: {CYAN}aws sso login --profile {active_profile}{RESET} and retry.\n", flush=True)
