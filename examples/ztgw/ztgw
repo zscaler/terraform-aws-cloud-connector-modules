@@ -1140,6 +1140,12 @@ def configure_wizard():
             client_id = prompt_input("Zscaler Client ID")
             client_secret = prompt_input("Zscaler Client Secret", secret=True)
 
+            cloud_norm = cloud.lower()
+            if cloud_norm.startswith("zscaler") and len(cloud_norm) > len("zscaler"):
+                suffix = cloud_norm[len("zscaler"):]
+                if suffix in ("beta", "one", "two", "three"):
+                    cloud = suffix
+
             _, used_insecure = validate_oneapi_credentials(vanity, cloud, client_id, client_secret)
 
     configure_aws(client_id, client_secret, vanity, cloud, insecure_skip_verify=used_insecure, deploy_mode=mode_choice)
@@ -1150,9 +1156,13 @@ def configure_wizard():
 def get_cloud_urls(cloud: str, vanity: str, login_domain_override: str = "") -> tuple:
     cloud = cloud.lower()
     login_domain_map = {
+        "beta": "zsloginbeta.net",
         "zscalerbeta": "zsloginbeta.net",
+        "three": "zsloginthree.net",
         "zscalerthree": "zsloginthree.net",
+        "one": "zsloginone.net",
         "zscalerone": "zsloginone.net",
+        "two": "zslogintwo.net",
         "zscalertwo": "zslogintwo.net",
     }
     login_domain = login_domain_override or login_domain_map.get(cloud, "zslogin.net")
