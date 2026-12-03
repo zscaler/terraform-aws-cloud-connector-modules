@@ -1292,9 +1292,6 @@ def run_terraform(action: str, target_cloud: str = ""):
     # 2. Run action
     cmd = ["terraform", f"-chdir={active_dir}", action]
     if action == "apply":
-        should_proceed = check_tenant_pending_activation(tfvars_file)
-        if not should_proceed:
-            sys.exit(0)
         cmd.append("-auto-approve")
     elif action == "destroy":
         print(f"{BOLD}Teardown Scope for {platform_name.upper()}:{RESET}")
@@ -1319,6 +1316,7 @@ def run_terraform(action: str, target_cloud: str = ""):
     env = os.environ.copy()
     # Force Go binaries (Terraform and AWS provider) to use OS resolver (cgo) instead of buggy/dead IPv6 DNS nameservers
     env["GODEBUG"] = "netdns=cgo"
+    env["PYTHONUNBUFFERED"] = "1"
     if os.path.exists(tfvars_file):
         try:
             with open(tfvars_file, "r") as f:
@@ -1328,51 +1326,41 @@ def run_terraform(action: str, target_cloud: str = ""):
             pass
 
     if platform_name == "aws":
+        active_profile = ""
         if os.path.exists(CONFIG_CACHE):
             try:
                 with open(CONFIG_CACHE) as f:
                     cdata = json.load(f)
+                    active_profile = cdata.get("aws_profile", "")
                     if cdata.get("aws_access_key_id"):
                         env["AWS_ACCESS_KEY_ID"] = cdata["aws_access_key_id"]
                         env["AWS_SECRET_ACCESS_KEY"] = cdata["aws_secret_access_key"]
                         if cdata.get("aws_session_token"):
                             env["AWS_SESSION_TOKEN"] = cdata["aws_session_token"]
-                    elif cdata.get("aws_profile") and "AWS_PROFILE" not in env and "AWS_ACCESS_KEY_ID" not in env:
-                        env["AWS_PROFILE"] = cdata["aws_profile"]
             except Exception:
                 pass
 
-        # PREFLIGHT AUTH CHECK: Ensure AWS SSO session is active before launching Terraform
-        if "AWS_ACCESS_KEY_ID" not in env:
+        if not active_profile:
             active_profile = env.get("AWS_PROFILE", "")
-            if not active_profile and os.path.exists(CONFIG_CACHE):
-                try:
-                    with open(CONFIG_CACHE) as f:
-                        active_profile = json.load(f).get("aws_profile", "")
-                except Exception:
-                    pass
 
-            # Only verify profile SSO if a profile was explicitly configured.
-            # If active_profile is empty, user relies on IAM Instance Profile, EKS IRSA, or cloud identity.
-            if active_profile:
-                if not check_and_login_aws_profile(active_profile):
-                    print(f"\n{RED}✗ Authentication Error: Cannot proceed with expired AWS SSO session for profile '{active_profile}'.{RESET}", flush=True)
-                    print(f"  Please run: {CYAN}aws sso login --profile {active_profile}{RESET} and retry.\n", flush=True)
-                    sys.exit(1)
+        # Always export fresh live STS temporary credentials if an AWS profile is in use
+        if active_profile and "AWS_ACCESS_KEY_ID" not in env:
+            if not check_and_login_aws_profile(active_profile):
+                print(f"\n{RED}✗ Authentication Error: Cannot proceed with expired AWS SSO session for profile '{active_profile}'.{RESET}", flush=True)
+                print(f"  Please run: {CYAN}aws sso login --profile {active_profile}{RESET} and retry.\n", flush=True)
+                sys.exit(1)
 
-                # Export live STS credentials so Terraform's AWS provider NEVER fails on Go SDK SSO cache bugs!
-                creds = export_aws_profile_credentials(active_profile)
-                if creds.get("AccessKeyId"):
-                    env["AWS_ACCESS_KEY_ID"] = creds["AccessKeyId"]
-                    env["AWS_SECRET_ACCESS_KEY"] = creds["SecretAccessKey"]
-                    if creds.get("SessionToken"):
-                        env["AWS_SESSION_TOKEN"] = creds["SessionToken"]
-                    # CRITICAL: Remove AWS_PROFILE from env so Terraform's AWS provider doesn't override STS credentials!
-                    env.pop("AWS_PROFILE", None)
-                else:
-                    print(f"\n{RED}✗ Authentication Error: Failed to export active STS credentials for profile '{active_profile}'.{RESET}", flush=True)
-                    print(f"  Please run: {CYAN}aws sso login --profile {active_profile}{RESET} and retry.\n", flush=True)
-                    sys.exit(1)
+            creds = export_aws_profile_credentials(active_profile)
+            if creds.get("AccessKeyId"):
+                env["AWS_ACCESS_KEY_ID"] = creds["AccessKeyId"]
+                env["AWS_SECRET_ACCESS_KEY"] = creds["SecretAccessKey"]
+                if creds.get("SessionToken"):
+                    env["AWS_SESSION_TOKEN"] = creds["SessionToken"]
+                # Pop AWS_PROFILE so Go AWS SDK never reads expired ~/.aws/sso/cache/
+                env.pop("AWS_PROFILE", None)
+
+    print(f"--> Executing: {' '.join(cmd)}\n", flush=True)
+    sys.stdout.flush()
 
     try:
         subprocess.run(cmd, env=env, check=True)
