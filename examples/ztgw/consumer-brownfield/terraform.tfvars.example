@@ -1,0 +1,36 @@
+# ==============================================================================
+# Zscaler ZTGW on AWS — Consumer-Brownfield Reference Configuration
+#
+# Attaches an existing customer AWS VPC to an existing Zscaler Endpoint Service.
+# Requires ZERO Zscaler OneAPI credentials.
+# ==============================================================================
+
+aws_region      = "us-east-1"
+customer_vpc_id = "vpc-0123456789abcdef0"
+deploy_key      = "ztgw-aws"
+
+# ------------------------------------------------------------------------------
+# 1. Zscaler Endpoint Service Name (REQUIRED)
+#
+# Provided by InfoSec / Zscaler Admin Portal (or output from gateway-only).
+# Format: com.amazonaws.vpce.<region>.vpce-svc-<id>
+# ------------------------------------------------------------------------------
+endpoint_service_name = "com.amazonaws.vpce.us-east-1.vpce-svc-0xxxxxxxxxxxxxxxxx"
+
+# ------------------------------------------------------------------------------
+# 2. Subnet for the GWLB Endpoint Interface
+# (Must be in a supported physical AZ containing Zscaler dataplane hardware, e.g. use1-az1)
+# ------------------------------------------------------------------------------
+endpoint_subnet_ids = [
+  "subnet-0123456789abcdef0"
+]
+
+# ------------------------------------------------------------------------------
+# 3. Workload Route Tables to Steer to Zscaler (0.0.0.0/0)
+# ------------------------------------------------------------------------------
+workload_route_table_ids = [
+  "rtb-0123456789abcdef0"
+]
+
+# Set to true to replace existing 0.0.0.0/0 routes with the ZTGW endpoint
+overwrite_existing_routes = true
