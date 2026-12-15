@@ -374,3 +374,13 @@ variable "fips_enabled" {
     error_message = "Variable fips_enabled must be either 'False' or 'True'."
   }
 }
+
+variable "conntrack_metrics_enabled" {
+  type        = string
+  description = "Enable publishing of ENA conntrack/allowance metrics (conntrack_allowance_available, conntrack_allowance_exceeded, pps/bw/linklocal allowance exceeded) to the Zscaler/ConnTrackMetrics CloudWatch namespace. Supported values are 'False' or 'True'. This setting is applied only for new deployments."
+  default     = "False"
+  validation {
+    condition     = var.conntrack_metrics_enabled == "False" || var.conntrack_metrics_enabled == "True"
+    error_message = "Variable conntrack_metrics_enabled must be either 'False' or 'True'."
+  }
+}

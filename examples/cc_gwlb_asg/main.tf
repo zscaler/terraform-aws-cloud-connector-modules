@@ -89,6 +89,7 @@ CC_URL=${var.cc_vm_prov_url}
 SECRET_NAME=${var.secret_name}
 HTTP_PROBE_PORT=${var.http_probe_port}
 FIPS_ENABLED=${var.fips_enabled}
+CONNTRACK_METRICS_ENABLED=${var.conntrack_metrics_enabled}
 USERDATA
 }
 
@@ -195,6 +196,8 @@ module "cc_iam" {
   # optional inputs. only required if byo_iam set to true
   byo_iam_instance_profile_id = var.byo_iam_instance_profile_id
   # optional inputs. only required if byo_iam set to true
+
+  conntrack_metrics_enabled = var.conntrack_metrics_enabled == "True"
 }
 
 
