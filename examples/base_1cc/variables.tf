@@ -251,7 +251,7 @@ variable "fips_enabled" {
 
 variable "conntrack_metrics_enabled" {
   type        = string
-  description = "Enable publishing of ENA conntrack/allowance metrics (conntrack_allowance_available, conntrack_allowance_exceeded, pps/bw/linklocal allowance exceeded) to the Zscaler/ConnTrackMetrics CloudWatch namespace. Supported values are 'False' or 'True'. This setting is applied only for new deployments."
+  description = "Enable publishing of ENA conntrack/allowance metrics (conntrack_allowance_available, conntrack_allowance_exceeded) to the Zscaler/ConnTrackMetrics CloudWatch namespace. Supported values are 'False' or 'True'. This setting is applied only for new deployments."
   default     = "False"
   validation {
     condition     = var.conntrack_metrics_enabled == "False" || var.conntrack_metrics_enabled == "True"
