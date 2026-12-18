@@ -1,0 +1,825 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# zsec — Zscaler Unified Zero Trust Gateway (ZTGW) Pure-Bash Deployment Tool
+#
+# Supports:
+#   - Clouds:     Google Cloud (GCP) & Amazon Web Services (AWS)
+#   - Modes:      Full (ZTGW + Consumer), ZTGW-Only, Consumer-Only
+#   - Topologies: Dedicated (1:1), Shared (Multi-VPC), Hub-and-Spoke
+#
+# 100% Pure Bash — No Python required for this interactive CLI.
+# ==============================================================================
+
+set -eo pipefail
+
+### COLOR CODES ###
+RED=$(tput setaf 1 2>/dev/null || echo "")
+GREEN=$(tput setaf 2 2>/dev/null || echo "")
+YELLOW=$(tput setaf 3 2>/dev/null || echo "")
+CYAN=$(tput setaf 6 2>/dev/null || echo "")
+BOLD=$(tput bold 2>/dev/null || echo "")
+RESET=$(tput sgr0 2>/dev/null || echo "")
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$DIR"
+
+# Force Go binaries (Terraform and cloud providers) to use OS resolver (cgo) instead of dead IPv6 DNS servers
+export GODEBUG="netdns=cgo"
+
+usage() {
+    local code="${1:-0}"
+    echo ""
+    echo "Usage: $0 <configure|apply|up|plan|destroy|output>"
+    echo ""
+    echo "  configure  Interactive setup wizard (discover VPCs, subnets, and physical AZs)"
+    echo "  apply/up   Deploy ZTGW + AWS consumer plumbing"
+    echo "  plan       Show Terraform plan preview for active configuration"
+    echo "  output     Show Terraform outputs"
+    echo "  destroy    Tear down all cloud resources and deprovision ZTGW"
+    echo ""
+    exit "$code"
+}
+
+banner() {
+    echo ""
+    echo "${GREEN}${BOLD}============================================================${RESET}"
+    echo "${GREEN}${BOLD}       Zscaler Zero Trust Gateway (ZTGW) Engine (AWS)       ${RESET}"
+    echo "${GREEN}${BOLD}              Pure-Bash Deployer (AWS)                      ${RESET}"
+    echo "${GREEN}${BOLD}============================================================${RESET}"
+    echo ""
+}
+
+case "$1" in
+    --help|-h|help)
+        usage
+        exit 0
+        ;;
+    configure|up|apply|plan|destroy|output) ;;
+    *)
+        usage
+        exit 1
+        ;;
+esac
+oper=$1
+
+banner
+
+# ---------------------------------------------------------------------------
+# Ensure Terraform binary is available
+# ---------------------------------------------------------------------------
+if ! command -v terraform &>/dev/null; then
+    if [ -x "./bin/terraform" ]; then
+        export PATH="${DIR}/bin:${PATH}"
+    else
+        echo "${YELLOW}'terraform' not found in system PATH.${RESET}"
+        echo "Detecting OS to install Terraform..."
+        archdetect=$(uname -m)
+        tversion="1.9.5"
+
+        case "$archdetect" in
+            x86_64|amd64) arch=amd64 ;;
+            aarch64|arm64) arch=arm64 ;;
+            *) arch=amd64 ;;
+        esac
+
+        if [[ "$OSTYPE" == "linux"* ]]; then
+            os_str=linux
+        elif [[ "$OSTYPE" == "darwin"* ]]; then
+            os_str=darwin
+        elif [[ "$OSTYPE" == "freebsd"* ]]; then
+            os_str=freebsd
+        else
+            echo "${RED}Unsupported OS: $OSTYPE. Please install Terraform manually.${RESET}"
+            exit 1
+        fi
+
+        mkdir -p ./bin
+        echo "Downloading Terraform v${tversion} for ${os_str}_${arch}..."
+        curl -so ./bin/terraform.zip "https://releases.hashicorp.com/terraform/${tversion}/terraform_${tversion}_${os_str}_${arch}.zip"
+        unzip -qo ./bin/terraform.zip -d ./bin
+        rm -f ./bin/terraform.zip
+        chmod +x ./bin/terraform
+        export PATH="${DIR}/bin:${PATH}"
+        echo "${GREEN}Terraform ready in ./bin/${RESET}"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Interactive Configuration Wizard (runs if configure or .zsecrc does not exist)
+# ---------------------------------------------------------------------------
+if [[ "$oper" == "configure" || (("$oper" == "up" || "$oper" == "plan") && ! -f ./.zsecrc && ! -f "${DIR}/end-to-end/terraform.tfvars") ]]; then
+    echo "${YELLOW}Starting Interactive Configuration Wizard...${RESET}"
+    echo ""
+
+    # Platform is fixed to AWS in this repository
+    TARGET_CLOUD="aws"
+    EXAMPLE_DIR="${DIR}/end-to-end"
+
+    # 1. Deployment Mode
+    echo "${BOLD}Select Deployment Mode:${RESET}"
+    echo "  [1] Full Deployment   — Provision ZTGW + wire cloud consumer plumbing (Recommended)"
+    echo "      ${CYAN}• Deploys managed gateway in Zscaler and attaches your customer VPC in a single step.${RESET}"
+    echo "  [2] ZTGW Only         — Provision ZTGW in Zscaler and output connection handle"
+    echo "      ${CYAN}• Best for InfoSec teams creating central gateways without managing customer VPCs.${RESET}"
+    echo "  [3] Consumer Only     — Connect an existing ZTGW to customer VPCs"
+    echo "      ${CYAN}• Best for App/Cloud teams connecting VPCs using an existing IDG or Endpoint Service.${RESET}"
+    echo "  [4] Greenfield Sandbox— Deploy isolated POC test lab (VPC + NAT + VMs)"
+    echo "      ${CYAN}• Complete sandbox environment to test traffic exiting through Zscaler.${RESET}"
+    read -r -p "Enter selection [1]: " mode_sel
+    mode_sel=${mode_sel:-1}
+
+    DEPLOY_MODE="$mode_sel"
+    DEPLOY_ZTGW="true"
+    DEPLOY_CONSUMER="true"
+    case "$mode_sel" in
+        2)
+            DEPLOY_ZTGW="true"
+            DEPLOY_CONSUMER="false"
+            EXAMPLE_DIR="${DIR}/gateway-only"
+            ;;
+        3)
+            DEPLOY_ZTGW="false"
+            DEPLOY_CONSUMER="true"
+            EXAMPLE_DIR="${DIR}/consumer-brownfield"
+            ;;
+        4)
+            DEPLOY_ZTGW="false"
+            DEPLOY_CONSUMER="false"
+            EXAMPLE_DIR="${DIR}/poc-sandbox"
+            ;;
+        *)
+            DEPLOY_ZTGW="true"
+            DEPLOY_CONSUMER="true"
+            EXAMPLE_DIR="${DIR}/end-to-end"
+            ;;
+    esac
+    echo ""
+
+    # 2. Zscaler OneAPI Credentials (for native ZTC Provider, if DEPLOY_ZTGW is true)
+    CLIENT_ID=""
+    CLIENT_SECRET=""
+    VANITY=""
+    CLOUD_ENV="zscaler"
+    INSECURE_VERIFY="false"
+
+    if [[ "$DEPLOY_ZTGW" == "true" ]]; then
+        echo "${BOLD}Zscaler OneAPI Credentials (for ZTC Provider)${RESET}"
+        z_cid="${ZSCALER_CLIENT_ID:-${zscaler_client_id:-}}"
+        z_sec="${ZSCALER_CLIENT_SECRET:-${zscaler_client_secret:-}}"
+        z_van="${ZSCALER_VANITY_DOMAIN:-${zscaler_vanity_domain:-}}"
+        z_cld="${ZSCALER_CLOUD:-${zscaler_cloud:-zscaler}}"
+
+        if [[ -n "$z_cid" && -n "$z_sec" && -n "$z_van" ]]; then
+            echo "${GREEN}✓ Found Zscaler credentials in environment (ZSCALER_CLIENT_ID: ${z_cid:0:8}...)${RESET}"
+            read -r -p "Use credentials from environment? (y/n) [y]: " use_env_creds
+            use_env_creds=${use_env_creds:-y}
+            if [[ "$use_env_creds" =~ ^[Yy] ]]; then
+                CLIENT_ID="$z_cid"
+                CLIENT_SECRET="$z_sec"
+                VANITY="$z_van"
+                CLOUD_ENV="$z_cld"
+            fi
+        fi
+
+        if [[ -z "$CLIENT_ID" ]]; then
+            echo "${CYAN}Tip: Set ZSCALER_CLIENT_ID, ZSCALER_CLIENT_SECRET, and ZSCALER_VANITY_DOMAIN in your shell to authenticate automatically.${RESET}"
+            read -r -p "Zscaler Vanity Domain [${z_van:-acme}]: " in_vanity
+            VANITY="${in_vanity:-${z_van:-acme}}"
+
+            echo "${CYAN}Available Clouds: zscaler, zscalerbeta, zscalerone, zscalertwo, zscalerthree${RESET}"
+            read -r -p "Zscaler Cloud [${z_cld}]: " in_cld
+            CLOUD_ENV="${in_cld:-$z_cld}"
+
+            read -r -p "Zscaler Client ID (or press Enter if using \$ZSCALER_CLIENT_ID): " in_cid
+            CLIENT_ID="${in_cid:-$z_cid}"
+
+            if [[ -n "$CLIENT_ID" ]]; then
+                read -r -s -p "Zscaler Client Secret: " in_sec
+                echo ""
+                CLIENT_SECRET="${in_sec:-$z_sec}"
+            fi
+        fi
+
+        # Pre-flight check: Validating Zscaler OneAPI credentials
+        if [[ -n "$CLIENT_ID" && -n "$CLIENT_SECRET" ]]; then
+            echo ""
+            echo "${CYAN}--> Pre-flight check: Validating Zscaler OneAPI credentials...${RESET}"
+            login_domain="zslogin.net"
+            clean_cloud=$(echo "$CLOUD_ENV" | tr '[:upper:]' '[:lower:]')
+            case "$clean_cloud" in
+                zscalerbeta|beta) login_domain="zsloginbeta.net" ;;
+                zscalergov|gov) login_domain="zidentitygov.net" ;;
+                govus) login_domain="zidentitygov.us" ;;
+                *) login_domain="zslogin.net" ;;
+            esac
+            token_url="https://${VANITY}.${login_domain}/oauth2/v1/token"
+
+            auth_success=false
+            insecure_needed=false
+
+            if command -v curl &>/dev/null; then
+                token_resp=$(curl -s -X POST "$token_url" \
+                    -H "Content-Type: application/x-www-form-urlencoded" \
+                    -d "grant_type=client_credentials&client_id=${CLIENT_ID}&client_secret=${CLIENT_SECRET}" 2>/dev/null || true)
+                if [[ "$token_resp" == *"access_token"* ]]; then
+                    auth_success=true
+                fi
+            fi
+
+            if [[ "$auth_success" == "true" ]]; then
+                echo "${GREEN}✓ Authentication successful with Zscaler OneAPI!${RESET}"
+            else
+                echo "${YELLOW}⚠ Warning: Could not verify Zscaler OneAPI credentials automatically.${RESET}"
+                read -r -p "Skip SSL verification for corporate TLS proxies / ZCC? (y/n) [n]: " skip_ssl
+                if [[ "$skip_ssl" =~ ^[Yy] ]]; then
+                    INSECURE_VERIFY="true"
+                fi
+            fi
+            echo ""
+        else
+            echo "${YELLOW}ℹ OneAPI credentials not entered interactively. Provider will read ZSCALER_CLIENT_ID and ZSCALER_CLIENT_SECRET from environment at runtime.${RESET}"
+            echo ""
+        fi
+    fi
+
+    # 4. Topology Selection
+    echo "${BOLD}Deployment Topology Selection:${RESET}"
+    echo "  [1] Dedicated (1:1)       — Protect a single workload VPC (Isolated)"
+    echo "      ${CYAN}• 1 Gateway per VPC: Zero cross-VPC blast radius, independent scaling.${RESET}"
+    echo "  [2] Shared (Multi-VPC)    — Protect multiple VPCs/projects with one shared ZTGW"
+    echo "      ${CYAN}• Maximum cost efficiency: 1 gateway shared across VPCs via cloud SDN without peering.${RESET}"
+    echo "  [3] Hub-and-Spoke         — Protect a Central Inspection Hub VPC (Peering / TGW / NCC)"
+    echo "      ${CYAN}• Spoke VPCs route through a central inspection transit hub before reaching ZTGW.${RESET}"
+    read -r -p "Enter selection [1]: " topo_sel
+    topo_sel=${topo_sel:-1}
+    echo ""
+
+    # 5. Cloud-Specific Parameters
+    TFVARS="${EXAMPLE_DIR}/terraform.tfvars"
+
+        # AWS Platform
+        echo "${BOLD}Amazon Web Services (AWS) Environment Settings${RESET}"
+        read -r -p "Customer 12-digit AWS Account ID: " AWS_ACCOUNT
+
+        echo ""
+        echo "${BOLD}AWS Authentication Method:${RESET}"
+        echo "  [1] AWS Profile (SSO / ~/.aws/config) [Recommended for local CLI]"
+        echo "  [2] Static Credentials (Access Key & Secret Key)"
+        echo "  [3] IAM Role / Cloud Identity (EC2 Instance Profile, EKS IRSA, or Env Vars) [Recommended for CI/CD & EC2]"
+        read -r -p "Enter selection [1]: " aws_auth_sel
+        aws_auth_sel=${aws_auth_sel:-1}
+
+        AWS_ACCESS_KEY=""
+        AWS_SECRET_KEY=""
+        AWS_SESSION_TOKEN=""
+        SELECTED_AWS_PROFILE=""
+
+        if [[ "$aws_auth_sel" == "2" ]]; then
+            read -r -p "AWS Access Key ID: " AWS_ACCESS_KEY
+            read -r -s -p "AWS Secret Access Key: " AWS_SECRET_KEY
+            echo ""
+            read -r -s -p "AWS Session Token (optional, for temporary STS): " AWS_SESSION_TOKEN
+            echo ""
+        elif [[ "$aws_auth_sel" == "3" ]]; then
+            echo "${CYAN}--> Using default AWS credential provider chain (IAM Instance Profile, EKS IRSA, or Environment Variables)${RESET}"
+        else
+            # Auto-pick AWS Profile
+            detected_profile=""
+            aws_cfg="${AWS_CONFIG_FILE:-$HOME/.aws/config}"
+            if [[ -n "$AWS_PROFILE" ]]; then
+                detected_profile="$AWS_PROFILE"
+            elif [[ -n "$AWS_ACCOUNT" && -f "$aws_cfg" ]]; then
+                matched_prof=$(grep -B 4 "sso_account_id = ${AWS_ACCOUNT}" "$aws_cfg" 2>/dev/null | grep -E '^\[profile ' | head -n 1 | sed 's/\[profile //; s/\]//')
+                if [[ -n "$matched_prof" ]]; then
+                    detected_profile="$matched_prof"
+                fi
+            fi
+
+            if [[ -z "$detected_profile" ]]; then
+                detected_profile="default"
+            fi
+
+            echo "${CYAN}Detected AWS Profile: '${detected_profile}'${RESET}"
+            read -r -p "Use profile '${detected_profile}'? (y/n) [y]: " confirm_prof
+            confirm_prof=${confirm_prof:-y}
+
+            SELECTED_AWS_PROFILE="$detected_profile"
+            if [[ ! "$confirm_prof" =~ ^[Yy] ]]; then
+                echo ""
+                echo "${BOLD}Available AWS Profiles on system:${RESET}"
+                available_profs=()
+                if command -v aws &>/dev/null; then
+                    while IFS= read -r p; do
+                        [[ -n "$p" ]] && available_profs+=("$p")
+                    done < <(aws configure list-profiles 2>/dev/null || true)
+                fi
+                if [[ ${#available_profs[@]} -eq 0 && -f "$aws_cfg" ]]; then
+                    while IFS= read -r p; do
+                        [[ -n "$p" ]] && available_profs+=("$p")
+                    done < <(grep -E '^\[profile ' "$aws_cfg" 2>/dev/null | sed 's/\[profile //; s/\]//')
+                fi
+
+                if [[ ${#available_profs[@]} -gt 0 ]]; then
+                    for idx in "${!available_profs[@]}"; do
+                        echo "  [$((idx+1))] ${available_profs[$idx]}"
+                    done
+                    read -r -p "Select profile number or enter name [${available_profs[0]}]: " prof_choice
+                    prof_choice=${prof_choice:-1}
+                    if [[ "$prof_choice" =~ ^[0-9]+$ ]] && [ "$prof_choice" -le "${#available_profs[@]}" ] && [ "$prof_choice" -gt 0 ]; then
+                        SELECTED_AWS_PROFILE="${available_profs[$((prof_choice-1))]}"
+                    else
+                        SELECTED_AWS_PROFILE="$prof_choice"
+                    fi
+                else
+                    read -r -p "Enter AWS Profile name [default]: " SELECTED_AWS_PROFILE
+                    SELECTED_AWS_PROFILE=${SELECTED_AWS_PROFILE:-default}
+                fi
+            fi
+            echo "${GREEN}✓ Using AWS Profile: ${SELECTED_AWS_PROFILE}${RESET}"
+        fi
+        echo ""
+
+        read -r -p "AWS Region [us-west-2]: " AWS_REGION
+        AWS_REGION=${AWS_REGION:-us-west-2}
+
+        # Pre-flight AWS verification
+        echo "${CYAN}--> Checking AWS credentials and permissions in ${AWS_REGION}...${RESET}"
+        if command -v aws &>/dev/null; then
+            check_env=()
+            if [[ -n "$AWS_ACCESS_KEY" ]]; then
+                export AWS_ACCESS_KEY_ID="$AWS_ACCESS_KEY"
+                export AWS_SECRET_ACCESS_KEY="$AWS_SECRET_KEY"
+                [[ -n "$AWS_SESSION_TOKEN" ]] && export AWS_SESSION_TOKEN="$AWS_SESSION_TOKEN"
+            elif [[ -n "$SELECTED_AWS_PROFILE" ]]; then
+                export AWS_PROFILE="$SELECTED_AWS_PROFILE"
+            fi
+            caller_identity=$(aws sts get-caller-identity --output json 2>/dev/null || true)
+            if [[ -n "$caller_identity" && "$caller_identity" == *"Arn"* ]]; then
+                caller_arn=$(echo "$caller_identity" | grep -o '"Arn": *"[^"]*"' | cut -d'"' -f4)
+                echo "${GREEN}✓ Authenticated as: ${caller_arn}${RESET}"
+
+                # Check EC2 Network permissions
+                if aws ec2 describe-vpcs --region "${AWS_REGION}" --max-items 1 &>/dev/null; then
+                    echo "${GREEN}✓ EC2 Network permissions verified in ${AWS_REGION}${RESET}"
+                else
+                    echo "${YELLOW}⚠ Warning: Could not verify EC2 permissions in ${AWS_REGION}. Ensure ec2:Describe* permissions are granted.${RESET}"
+                fi
+            elif [[ -n "$SELECTED_AWS_PROFILE" ]]; then
+                echo "${YELLOW}⚠ AWS session for profile '${SELECTED_AWS_PROFILE}' appears expired or unauthenticated.${RESET}"
+                read -r -p "Run 'aws sso login --profile ${SELECTED_AWS_PROFILE}' now? (y/n) [y]: " confirm_sso
+                confirm_sso=${confirm_sso:-y}
+                if [[ "$confirm_sso" =~ ^[Yy] ]]; then
+                    echo "${CYAN}--> Running 'aws sso login --profile ${SELECTED_AWS_PROFILE}'...${RESET}"
+                    aws sso login --profile "${SELECTED_AWS_PROFILE}"
+                    caller_identity=$(aws sts get-caller-identity --output json 2>/dev/null || true)
+                    if [[ -n "$caller_identity" && "$caller_identity" == *"Arn"* ]]; then
+                        caller_arn=$(echo "$caller_identity" | grep -o '"Arn": *"[^"]*"' | cut -d'"' -f4)
+                        echo "${GREEN}✓ Authenticated as: ${caller_arn}${RESET}"
+                        if aws ec2 describe-vpcs --region "${AWS_REGION}" --max-items 1 &>/dev/null; then
+                            echo "${GREEN}✓ EC2 Network permissions verified in ${AWS_REGION}${RESET}"
+                        fi
+                    else
+                        echo "${RED}✗ AWS Authentication still failing after login.${RESET}"
+                    fi
+                fi
+            else
+                echo "${YELLOW}⚠ Warning: AWS authentication check failed. Verify your profile or credentials.${RESET}"
+            fi
+        fi
+        echo ""
+        AWS_REGION=${AWS_REGION:-us-west-2}
+        read -r -p "ZTGW Name [aws-ztgw-${AWS_REGION}]: " ZTGW_NAME
+        ZTGW_NAME=${ZTGW_NAME:-aws-ztgw-${AWS_REGION}}
+
+        EXISTING_EP=""
+        if [[ "$DEPLOY_ZTGW" == "false" ]]; then
+            read -r -p "Existing GWLB Endpoint Service Name (com.amazonaws.vpce...): " EXISTING_EP
+        fi
+
+        AWS_CONSUMER_VARS=""
+        if [[ "$DEPLOY_CONSUMER" == "true" ]]; then
+            # 1. VPC Discovery with Name tags & CIDRs
+            vpc_list=()
+            vpc_ids=()
+            if command -v aws &>/dev/null; then
+                while IFS=$'\t' read -r v_id v_name v_cidr; do
+                    if [[ -n "$v_id" ]]; then
+                        vpc_ids+=("$v_id")
+                        name_display=""
+                        [[ -n "$v_name" && "$v_name" != "None" ]] && name_display=" — ${v_name}"
+                        vpc_list+=("${v_id}${name_display} (CIDR: ${v_cidr})")
+                    fi
+                done < <(aws ec2 describe-vpcs --region "$AWS_REGION" --query "Vpcs[*].[VpcId,Tags[?Key=='Name']|[0].Value,CidrBlock]" --output text 2>/dev/null || true)
+            fi
+
+            if [[ ${#vpc_list[@]} -gt 0 ]]; then
+                echo ""
+                echo "${CYAN}Discovered existing VPCs in ${AWS_REGION}:${RESET}"
+                for idx in "${!vpc_list[@]}"; do
+                    echo "  [$((idx+1))] ${vpc_list[$idx]}"
+                done
+                read -r -p "Select VPC number or enter ID [1]: " vpc_choice
+                vpc_choice=${vpc_choice:-1}
+                if [[ "$vpc_choice" =~ ^[0-9]+$ ]] && [ "$vpc_choice" -le "${#vpc_ids[@]}" ] && [ "$vpc_choice" -gt 0 ]; then
+                    AWS_VPC="${vpc_ids[$((vpc_choice-1))]}"
+                else
+                    AWS_VPC="$vpc_choice"
+                fi
+            else
+                echo "${YELLOW}ℹ AWS CLI discovery unavailable or returned no VPCs. Defaulting to manual input.${RESET}"
+                read -r -p "Customer VPC ID (e.g. vpc-0123456789abcdef0): " AWS_VPC
+            fi
+            echo "${GREEN}✓ Using VPC: ${AWS_VPC}${RESET}"
+
+            # 2. Discover Subnets and map subnet counts per Availability Zone
+            sub_list=()
+            sub_ids=()
+            sub_azs=()
+            sub_names=()
+            sub_cidrs=()
+            if command -v aws &>/dev/null; then
+                while IFS=$'\t' read -r s_id s_name s_az s_cidr; do
+                    if [[ -n "$s_id" ]]; then
+                        sub_ids+=("$s_id")
+                        sub_azs+=("$s_az")
+                        sub_names+=("$s_name")
+                        sub_cidrs+=("$s_cidr")
+                    fi
+                done < <(aws ec2 describe-subnets --region "$AWS_REGION" --filters Name=vpc-id,Values="$AWS_VPC" --query "Subnets[*].[SubnetId,Tags[?Key=='Name']|[0].Value,AvailabilityZone,CidrBlock]" --output text 2>/dev/null || true)
+            fi
+
+            # 3. Discover supported ZTGW letter zones in this account (ZoneId ending in -az1 or -az2 or use1-az5)
+            supported_ztgw_azs=()
+            if command -v aws &>/dev/null; then
+                while IFS= read -r z; do
+                    [[ -n "$z" ]] && supported_ztgw_azs+=("$z")
+                done < <(aws ec2 describe-availability-zones --region "$AWS_REGION" --query "AvailabilityZones[?ends_with(ZoneId, '-az1') || ends_with(ZoneId, '-az2') || ZoneId=='use1-az5'].ZoneName" --output text 2>/dev/null | tr '\t' '\n' || true)
+            fi
+
+            if [[ ${#supported_ztgw_azs[@]} -gt 0 ]]; then
+                echo ""
+                echo "${CYAN}--> In this AWS account, Zscaler ZTGW in ${AWS_REGION} operates in Availability Zones: ${BOLD}${supported_ztgw_azs[*]}${RESET}"
+            fi
+
+            # Build compatible and unsupported subnet lists
+            compatible_sub_ids=()
+            compatible_sub_display=()
+            unsupported_sub_ids=()
+            unsupported_sub_names=()
+            unsupported_sub_azs=()
+            for idx in "${!sub_ids[@]}"; do
+                s_id="${sub_ids[$idx]}"
+                s_az="${sub_azs[$idx]}"
+                s_name="${sub_names[$idx]}"
+                s_cidr="${sub_cidrs[$idx]}"
+                name_display=""
+                [[ -n "$s_name" && "$s_name" != "None" ]] && name_display=" — ${s_name}"
+                if [[ ${#supported_ztgw_azs[@]} -eq 0 ]] || [[ " ${supported_ztgw_azs[*]} " =~ " ${s_az} " ]]; then
+                    compatible_sub_ids+=("$s_id")
+                    compatible_sub_display+=("${s_id}${name_display} (AZ: ${s_az}, CIDR: ${s_cidr}) ${GREEN}[Compatible]${RESET}")
+                else
+                    unsupported_sub_ids+=("$s_id")
+                    unsupported_sub_names+=("${s_id}${name_display}")
+                    unsupported_sub_azs+=("$s_az")
+                fi
+            done
+
+            if [[ ${#compatible_sub_display[@]} -gt 0 ]]; then
+                echo ""
+                echo "${CYAN}Subnets compatible to host the ZTGW Endpoint (in ${supported_ztgw_azs[*]}):${RESET}"
+                for idx in "${!compatible_sub_display[@]}"; do
+                    echo "  [$((idx+1))] ${compatible_sub_display[$idx]}"
+                done
+
+                if [[ ${#unsupported_sub_names[@]} -gt 0 ]]; then
+                    echo ""
+                    echo "${YELLOW}ℹ NOTE: Subnets in other zones cannot host the endpoint interface because Zscaler has no physical dataplane in those AZs:${RESET}"
+                    for idx in "${!unsupported_sub_names[@]}"; do
+                        echo "    • ${unsupported_sub_names[$idx]} (AZ: ${unsupported_sub_azs[$idx]})"
+                    done
+                    echo "  Workloads in those zones will automatically route their outbound traffic across the VPC to this endpoint."
+                    echo ""
+                fi
+
+                sub_default="1,2"
+                [[ ${#compatible_sub_display[@]} -lt 2 ]] && sub_default="1"
+
+                while true; do
+                    read -r -p "Select subnet number(s) to host the GWLB endpoint (comma-separated, min 1 per AZ) [${sub_default}]: " sub_choice
+                    sub_choice=${sub_choice:-$sub_default}
+                    selected_subs=()
+                    incompatible_err=()
+                    IFS=',' read -ra ADDR <<< "$sub_choice"
+                    for s_sel in "${ADDR[@]}"; do
+                        s_sel=$(echo "$s_sel" | tr -d ' ')
+                        if [[ "$s_sel" =~ ^[0-9]+$ ]] && [ "$s_sel" -le "${#compatible_sub_ids[@]}" ] && [ "$s_sel" -gt 0 ]; then
+                            cur_id="${compatible_sub_ids[$((s_sel-1))]}"
+                            selected_subs+=("\"${cur_id}\"")
+                        elif [[ -n "$s_sel" ]]; then
+                            for idx in "${!unsupported_sub_ids[@]}"; do
+                                if [[ "${unsupported_sub_ids[$idx]}" == "$s_sel" ]]; then
+                                    incompatible_err+=("$s_sel (${unsupported_sub_azs[$idx]})")
+                                fi
+                            done
+                            if [[ ${#incompatible_err[@]} -eq 0 ]]; then
+                                selected_subs+=("\"${s_sel}\"")
+                            fi
+                        fi
+                    done
+                    if [[ ${#incompatible_err[@]} -gt 0 ]]; then
+                        echo "${RED}✗ Incompatible subnet selected: ${incompatible_err[*]}${RESET}"
+                        echo "  Zscaler ZTGW in ${AWS_REGION} only supports Availability Zones: ${BOLD}${supported_ztgw_azs[*]}${RESET} in this account."
+                        echo "  Please select only compatible subnets."
+                        continue
+                    fi
+                    break
+                done
+                AWS_SUBNETS="[$(IFS=, ; echo "${selected_subs[*]}")]"
+            else
+                echo "${YELLOW}ℹ Subnet discovery unavailable. Defaulting to manual input.${RESET}"
+                read -r -p "Endpoint Subnet IDs (e.g. [\"subnet-1\", \"subnet-2\"]): " AWS_SUBNETS
+            fi
+            echo "${GREEN}✓ Using Subnets: ${AWS_SUBNETS}${RESET}"
+
+            # 3. Route Table Discovery with Name tags & default route collision check
+            rt_list=()
+            rt_ids=()
+            rt_default_targets=()
+            if command -v aws &>/dev/null; then
+                while IFS=$'\t' read -r r_id r_name r_main r_def; do
+                    if [[ -n "$r_id" ]]; then
+                        rt_ids+=("$r_id")
+                        rt_default_targets+=("$r_def")
+                        name_display=""
+                        [[ -n "$r_name" && "$r_name" != "None" ]] && name_display=" — ${r_name}"
+                        [[ "$r_main" == "True" ]] && name_display="${name_display} [Main VPC Route Table]"
+                        if [[ -n "$r_def" && "$r_def" != "None" ]]; then
+                            name_display="${name_display} (Has 0.0.0.0/0 -> ${r_def})"
+                        fi
+                        rt_list+=("${r_id}${name_display}")
+                    fi
+                done < <(aws ec2 describe-route-tables --region "$AWS_REGION" --filters Name=vpc-id,Values="$AWS_VPC" --query "RouteTables[*].[RouteTableId,Tags[?Key=='Name']|[0].Value,Associations[?Main==\`true\`]|[0].Main,(Routes[?DestinationCidrBlock=='0.0.0.0/0']|[0]).GatewayId || (Routes[?DestinationCidrBlock=='0.0.0.0/0']|[0]).NatGatewayId || (Routes[?DestinationCidrBlock=='0.0.0.0/0']|[0]).TransitGatewayId || (Routes[?DestinationCidrBlock=='0.0.0.0/0']|[0]).VpcEndpointId || (Routes[?DestinationCidrBlock=='0.0.0.0/0']|[0]).NetworkInterfaceId]" --output text 2>/dev/null || true)
+            fi
+
+            OVERWRITE_ROUTES=true
+            if [[ ${#rt_list[@]} -gt 0 ]]; then
+                echo ""
+                echo "${CYAN}Discovered Route Tables in ${AWS_VPC}:${RESET}"
+                for idx in "${!rt_list[@]}"; do
+                    echo "  [$((idx+1))] ${rt_list[$idx]}"
+                done
+                read -r -p "Select route table number(s) to steer to ZTGW (comma-separated) [1]: " rt_choice
+                rt_choice=${rt_choice:-1}
+                selected_rts=()
+                IFS=',' read -ra ADDR <<< "$rt_choice"
+                for r_sel in "${ADDR[@]}"; do
+                    r_sel=$(echo "$r_sel" | tr -d ' ')
+                    if [[ "$r_sel" =~ ^[0-9]+$ ]] && [ "$r_sel" -le "${#rt_ids[@]}" ] && [ "$r_sel" -gt 0 ]; then
+                        cur_rt="${rt_ids[$((r_sel-1))]}"
+                        cur_def="${rt_default_targets[$((r_sel-1))]}"
+                        if [[ -n "$cur_def" && "$cur_def" != "None" ]]; then
+                            echo "${YELLOW}⚠ Notice: Route table '${cur_rt}' already has a 0.0.0.0/0 route pointing to '${cur_def}'.${RESET}"
+                            read -r -p "Overwrite/replace the existing 0.0.0.0/0 route in '${cur_rt}' to steer traffic through ZTGW? (y/n) [y]: " confirm_ovw
+                            confirm_ovw=${confirm_ovw:-y}
+                            if [[ ! "$confirm_ovw" =~ ^[Yy] ]]; then
+                                OVERWRITE_ROUTES=false
+                                echo "${YELLOW}Skipping route overwrite.${RESET}"
+                            fi
+                        fi
+                        selected_rts+=("\"${cur_rt}\"")
+                    elif [[ -n "$r_sel" ]]; then
+                        selected_rts+=("\"${r_sel}\"")
+                    fi
+                done
+                AWS_RTS="[$(IFS=, ; echo "${selected_rts[*]}")]"
+            else
+                echo "${YELLOW}ℹ Route table discovery unavailable. Defaulting to manual input.${RESET}"
+                read -r -p "Workload Route Table ID to steer: " AWS_RT
+                AWS_RTS="[\"${AWS_RT}\"]"
+            fi
+            echo "${GREEN}✓ Using Route Tables: ${AWS_RTS}${RESET}"
+
+            AWS_CONSUMER_VARS="customer_vpc_id         = \"${AWS_VPC}\"
+endpoint_subnet_ids     = ${AWS_SUBNETS}
+workload_route_table_ids = ${AWS_RTS}
+overwrite_existing_routes = ${OVERWRITE_ROUTES}"
+        fi
+
+        target_tf_az_list=()
+        if command -v aws &>/dev/null; then
+            while IFS= read -r zid; do
+                [[ -n "$zid" ]] && target_tf_az_list+=("\"$zid\"")
+            done < <(aws ec2 describe-availability-zones --region "$AWS_REGION" --query "AvailabilityZones[?ends_with(ZoneId, '-az1') || ends_with(ZoneId, '-az2')].ZoneId" --output text 2>/dev/null | tr '\t' '\n' || true)
+        fi
+        if [[ ${#target_tf_az_list[@]} -ge 2 ]]; then
+            TARGET_TF_AZS="[$(IFS=, ; echo "${target_tf_az_list[*]}")]"
+        else
+            pfx=$(echo "${AWS_REGION}" | tr -d '-' | cut -c 1-4)
+            TARGET_TF_AZS="[\"${pfx}-az1\", \"${pfx}-az2\"]"
+        fi
+
+        TFVARS="${EXAMPLE_DIR}/terraform.tfvars"
+        mkdir -p "${EXAMPLE_DIR}"
+
+        case "${DEPLOY_MODE}" in
+            2)
+                cat <<EOF > "$TFVARS"
+# Generated by ./zsec (Mode 2: Gateway Only)
+aws_region               = "${AWS_REGION}"
+gateway_name             = "${ZTGW_NAME}"
+location_name            = "${ZTGW_NAME}"
+availability_zones       = ${TARGET_TF_AZS}
+customer_aws_account_ids = ["${AWS_ACCOUNT}"]
+
+client_id                = "${CLIENT_ID}"
+client_secret            = "${CLIENT_SECRET}"
+vanity_domain            = "${VANITY}"
+cloud                    = "${CLOUD_ENV}"
+EOF
+                ;;
+            3)
+                cat <<EOF > "$TFVARS"
+# Generated by ./zsec (Mode 3: Consumer Brownfield)
+aws_region                = "${AWS_REGION}"
+customer_vpc_id           = "${AWS_VPC}"
+vpc_id                    = "${AWS_VPC}"
+endpoint_subnet_ids       = ${AWS_SUBNETS}
+workload_route_table_ids  = ${AWS_RTS}
+overwrite_existing_routes = ${OVERWRITE_ROUTES}
+endpoint_service_name     = "${EXISTING_EP}"
+EOF
+                ;;
+            4)
+                first_az=$(echo "$TARGET_TF_AZS" | grep -o '"[^"]*"' | head -n 1 | tr -d '"')
+                cat <<EOF > "$TFVARS"
+# Generated by ./zsec (Mode 4: POC Sandbox)
+aws_region            = "${AWS_REGION}"
+physical_az_id        = "${first_az:-use1-az1}"
+endpoint_service_name = "${EXISTING_EP}"
+EOF
+                ;;
+            *)
+                cat <<EOF > "$TFVARS"
+# Generated by ./zsec (Mode 1: End-to-End)
+aws_region              = "${AWS_REGION}"
+customer_aws_account_id = "${AWS_ACCOUNT}"
+deploy_ztgw             = ${DEPLOY_ZTGW}
+deploy_consumer         = ${DEPLOY_CONSUMER}
+insecure_skip_verify    = ${INSECURE_VERIFY}
+
+gateway_name            = "${ZTGW_NAME}"
+location_name           = "${ZTGW_NAME}"
+availability_zones      = ${TARGET_TF_AZS}
+
+client_id               = "${CLIENT_ID}"
+client_secret           = "${CLIENT_SECRET}"
+vanity_domain           = "${VANITY}"
+cloud                   = "${CLOUD_ENV}"
+
+$(if [[ -n "$EXISTING_EP" ]]; then echo "endpoint_service_name = \"${EXISTING_EP}\""; fi)
+
+${AWS_CONSUMER_VARS}
+EOF
+                ;;
+        esac
+        chmod 600 "$TFVARS"
+
+    # Save to .zsecrc cache
+    cat <<EOF > ./.zsecrc
+TARGET_CLOUD="${TARGET_CLOUD}"
+DEPLOY_MODE="${DEPLOY_MODE}"
+EXAMPLE_DIR="${EXAMPLE_DIR}"
+DEPLOY_ZTGW="${DEPLOY_ZTGW}"
+DEPLOY_CONSUMER="${DEPLOY_CONSUMER}"
+INSECURE_VERIFY="${INSECURE_VERIFY}"
+SELECTED_AWS_PROFILE="${SELECTED_AWS_PROFILE}"
+AWS_ACCESS_KEY="${AWS_ACCESS_KEY_ID}"
+AWS_SECRET_KEY="${AWS_SECRET_ACCESS_KEY}"
+AWS_SESSION_TOKEN="${AWS_SESSION_TOKEN}"
+EOF
+    chmod 600 ./.zsecrc
+    echo ""
+    echo "${GREEN}✓ Configuration saved:${RESET} ${TFVARS}"
+    echo "Setup complete! You can now run:"
+    echo "  ${CYAN}./zsec plan${RESET} or ${CYAN}./zsec up${RESET}"
+    echo ""
+    if [[ "$oper" == "configure" ]]; then
+        exit 0
+    fi
+fi
+
+# Load active configuration cache if present
+if [[ -f ./.zsecrc ]]; then
+    # shellcheck source=/dev/null
+    source ./.zsecrc
+fi
+
+TARGET_CLOUD="aws"
+[[ "$DIR" == *"gcp"* ]] && TARGET_CLOUD="gcp"
+CLOUD_UPPER=$(echo "$TARGET_CLOUD" | tr '[:lower:]' '[:upper:]')
+
+if [[ -z "$EXAMPLE_DIR" ]]; then
+    case "${DEPLOY_MODE:-1}" in
+        2) EXAMPLE_DIR="${DIR}/gateway-only" ;;
+        3) EXAMPLE_DIR="${DIR}/consumer-brownfield" ;;
+        4) EXAMPLE_DIR="${DIR}/poc-sandbox" ;;
+        *) EXAMPLE_DIR="${DIR}/end-to-end" ;;
+    esac
+fi
+
+if [[ -n "$AWS_ACCESS_KEY_ID" || -n "$AWS_ACCESS_KEY" ]]; then
+    export AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-$AWS_ACCESS_KEY}"
+    export AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-$AWS_SECRET_KEY}"
+    [[ -n "$AWS_SESSION_TOKEN" ]] && export AWS_SESSION_TOKEN="$AWS_SESSION_TOKEN"
+elif [[ -n "$SELECTED_AWS_PROFILE" && -z "$AWS_PROFILE" ]]; then
+    export AWS_PROFILE="$SELECTED_AWS_PROFILE"
+fi
+
+if [[ "$INSECURE_VERIFY" == "true" ]]; then
+    export INSECURE_SKIP_VERIFY=true
+fi
+
+# ---------------------------------------------------------------------------
+# Execute Operation
+# ---------------------------------------------------------------------------
+echo "${CYAN}Target Platform:${RESET} ${CLOUD_UPPER} (${EXAMPLE_DIR})"
+
+# Preflight AWS Auth Check: Ensure SSO session is active before running any Terraform operation
+if [[ "$TARGET_CLOUD" == "aws" && -n "$SELECTED_AWS_PROFILE" && -z "$AWS_ACCESS_KEY_ID" && -z "$AWS_ACCESS_KEY" ]]; then
+    target_prof="${SELECTED_AWS_PROFILE:-$AWS_PROFILE}"
+    target_prof="${target_prof:-default}"
+    if command -v aws &>/dev/null; then
+        if ! aws sts get-caller-identity --profile "$target_prof" &>/dev/null; then
+            echo ""
+            echo "${YELLOW}⚠ AWS SSO session for profile '${target_prof}' is expired or unauthorized.${RESET}"
+            read -r -p "Run 'aws sso login --profile ${target_prof}' now? (y/n) [y]: " confirm_sso
+            confirm_sso=${confirm_sso:-y}
+            if [[ "$confirm_sso" =~ ^[Yy] ]]; then
+                echo "${CYAN}--> Running 'aws sso login --profile ${target_prof}'...${RESET}"
+                aws sso login --profile "${target_prof}"
+                if aws sts get-caller-identity --profile "$target_prof" &>/dev/null; then
+                    echo "${GREEN}✓ Successfully authenticated via AWS SSO.${RESET}\n"
+                else
+                    echo "${RED}✗ Authentication failed after login attempt.${RESET}\n"
+                fi
+            fi
+        fi
+        # Export live STS credentials so Terraform Go SDK never fails on SSO cache bugs
+        eval "$(aws configure export-credentials --profile "$target_prof" --format env 2>/dev/null || true)"
+        unset AWS_PROFILE
+    fi
+fi
+
+case "$oper" in
+    plan)
+        echo "Running terraform plan..."
+        terraform -chdir="${EXAMPLE_DIR}" plan
+        ;;
+    up|apply)
+        echo "Running terraform apply..."
+        terraform -chdir="${EXAMPLE_DIR}" apply -auto-approve
+        echo ""
+        echo "${GREEN}============================================================${RESET}"
+        echo "${GREEN}  ZTGW Deployment Complete!${RESET}"
+        echo "${GREEN}============================================================${RESET}"
+        terraform -chdir="${EXAMPLE_DIR}" output
+        ;;
+    destroy)
+        echo ""
+        echo "${BOLD}Teardown Scope for ${CLOUD_UPPER}:${RESET}"
+        echo "  [1] Full Teardown — Destroy cloud consumer VPC plumbing AND deprovision ZTGW in Zscaler"
+        echo "  [2] Consumer Only — Disconnect cloud VPC endpoints/routes (keep ZTGW active in Zscaler)"
+        echo "  [3] Cancel"
+        read -r -p "Enter selection (1, 2, or 3) [1]: " scope_sel
+        scope_sel=${scope_sel:-1}
+        if [[ "$scope_sel" == "3" || "$scope_sel" == "c" || "$scope_sel" == "cancel" ]]; then
+            echo "Teardown cancelled."
+            exit 0
+        elif [[ "$scope_sel" == "2" ]]; then
+            consumer_module="module.gwlb_consumer"
+            [[ "$TARGET_CLOUD" == "gcp" ]] && consumer_module="module.nsi_consumer"
+            echo ""
+            echo "${CYAN}--> Tearing down consumer plumbing only (${consumer_module})...${RESET}"
+            terraform -chdir="${EXAMPLE_DIR}" destroy -target "${consumer_module}" -auto-approve
+            echo ""
+            echo "${GREEN}✓ Consumer plumbing disconnected. ZTGW in Zscaler remains active.${RESET}"
+            exit 0
+        fi
+
+        while true; do
+            read -r -p "${RED}${BOLD}Are you sure you want to completely destroy all ${CLOUD_UPPER} ZTGW and cloud resources? (yes/no): ${RESET}" confirm
+            case $confirm in
+                yes|y) break ;;
+                no|n) echo "Destroy cancelled."; exit 0 ;;
+                *) echo "Please enter yes or no." ;;
+            esac
+        done
+        echo "Running terraform destroy..."
+        terraform -chdir="${EXAMPLE_DIR}" destroy -auto-approve
+        echo ""
+        echo "${GREEN}Teardown complete.${RESET}"
+        ;;
+    output)
+        terraform -chdir="${EXAMPLE_DIR}" output
+        ;;
+esac

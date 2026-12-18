@@ -1,0 +1,1171 @@
+#!/usr/bin/env python3
+"""
+ztgw — Interactive CLI and Orchestrator for Zscaler Unified ZTGW (GCP & AWS).
+
+Zero external dependencies (pure Python standard library).
+Provides a modern, delightful CLI experience for first-time users, POCs,
+and field engineers, on top of pure native Terraform.
+
+Commands:
+  ./ztgw configure   Interactive guided setup with topology selection (Dedicated, Shared, Hub-and-Spoke)
+  ./ztgw plan        Run terraform plan for the selected cloud
+  ./ztgw apply       Provision ZTGW + consumer VPC plumbing in one shot
+  ./ztgw destroy     Cleanly tear down consumer plumbing and deprovision ZTGW
+  ./ztgw output      Show Terraform outputs (Endpoint / IDG, egress IPs)
+"""
+
+import getpass
+import json
+import os
+import shutil
+import ssl
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+# ANSI Colors
+GREEN = "\033[92m"
+YELLOW = "\033[93m"
+CYAN = "\033[96m"
+RED = "\033[91m"
+BOLD = "\033[1m"
+RESET = "\033[0m"
+
+REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
+CONFIG_CACHE = os.path.join(REPO_ROOT, ".ztgw-config.json")
+
+
+def banner():
+    print(f"\n{GREEN}{BOLD}============================================================{RESET}")
+    print(f"{GREEN}{BOLD}       Zscaler Zero Trust Gateway (ZTGW) Engine (AWS)       {RESET}")
+    print(f"{GREEN}{BOLD}          Dedicated • Shared • Hub-and-Spoke Topologies     {RESET}")
+    print(f"{GREEN}{BOLD}============================================================{RESET}\n")
+
+
+def check_terraform_installed():
+    local_tf = os.path.join(REPO_ROOT, "bin", "terraform")
+    if os.path.isfile(local_tf) and os.access(local_tf, os.X_OK):
+        bin_dir = os.path.join(REPO_ROOT, "bin")
+        if bin_dir not in os.environ.get("PATH", ""):
+            os.environ["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
+
+    if not shutil.which("terraform"):
+        print(f"{RED}ERROR: 'terraform' binary not found on your PATH.{RESET}")
+        print("Please install Terraform (https://developer.hashicorp.com/terraform/install):")
+        print("  Linux (Debian/Ubuntu):  sudo apt-get install terraform")
+        print("  Linux (RHEL/CentOS):    sudo dnf install terraform")
+        print("  macOS:                  brew install hashicorp/tap/terraform")
+        print("  Windows:                choco install terraform\n")
+        sys.exit(1)
+
+
+def prompt_input(prompt: str, default: str = None, secret: bool = False) -> str:
+    default_hint = f" [{CYAN}{default}{RESET}]" if default else ""
+    full_prompt = f"{BOLD}{prompt}{RESET}{default_hint}: "
+    try:
+        if secret:
+            if sys.stdin.isatty():
+                val = getpass.getpass(full_prompt).strip()
+            else:
+                val = sys.stdin.readline().strip()
+        else:
+            val = input(full_prompt).strip()
+    except EOFError:
+        return default or ""
+    return val if val else (default if default else "")
+
+
+def build_ssl_context(insecure: bool = False) -> ssl.SSLContext:
+    if insecure or os.environ.get("INSECURE_SKIP_VERIFY", "").lower() in ("true", "1", "yes"):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+
+    ctx = ssl.create_default_context()
+
+    # 1. Try certifi if installed in Python environment
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+        return ctx
+    except (ImportError, Exception):
+        pass
+
+    # 2. Check standard cross-platform and Linux/Unix CA trust stores
+    ca_candidates = [
+        # Explicit user/system environment overrides
+        os.environ.get("SSL_CERT_FILE"),
+        os.environ.get("REQUESTS_CA_BUNDLE"),
+        os.environ.get("CURL_CA_BUNDLE"),
+        # Debian / Ubuntu / Alpine / Arch / Gentoo / Google Cloud Shell
+        "/etc/ssl/certs/ca-certificates.crt",
+        # RedHat / CentOS / Rocky / Alma / Amazon Linux / Fedora
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        # openSUSE / SLES
+        "/etc/ssl/ca-bundle.pem",
+        # FreeBSD / OpenBSD / NetBSD
+        "/usr/local/share/certs/ca-root-nss.crt",
+        "/etc/ssl/cert.pem",
+        # macOS Homebrew (Intel & Apple Silicon)
+        "/opt/homebrew/etc/ca-certificates/cert.pem",
+        "/usr/local/etc/ca-certificates/cert.pem",
+        "/usr/local/etc/openssl/cert.pem",
+    ]
+    for ca_path in ca_candidates:
+        if ca_path and os.path.isfile(ca_path):
+            try:
+                ctx.load_verify_locations(cafile=ca_path)
+                return ctx
+            except Exception:
+                pass
+    return ctx
+
+
+def validate_oneapi_credentials(vanity: str, cloud: str, client_id: str, client_secret: str, login_domain_override: str = "") -> tuple:
+    print(f"\n{CYAN}--> Pre-flight check: Validating Zscaler OneAPI credentials...{RESET}")
+    cloud = cloud.lower()
+    login_domain_map = {
+        "beta": "zsloginbeta.net",
+        "zscalerbeta": "zsloginbeta.net",
+        "gov": "zidentitygov.net",
+        "zscalergov": "zidentitygov.net",
+        "govus": "zidentitygov.us",
+    }
+    login_domain = login_domain_override or login_domain_map.get(cloud, "zslogin.net")
+    token_url = f"https://{vanity}.{login_domain}/oauth2/v1/token"
+
+    data = urllib.parse.urlencode({
+        "grant_type": "client_credentials",
+        "client_id": client_id,
+        "client_secret": client_secret,
+    }).encode("utf-8")
+
+    req = urllib.request.Request(token_url, data=data, headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
+
+    # 1. Try standard SSL verification
+    ctx = build_ssl_context(insecure=False)
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            if "access_token" in body:
+                print(f"{GREEN}✓ Authentication successful with Zscaler OneAPI!{RESET}\n")
+                return True, False
+    except Exception as e:
+        err_str = str(e)
+        if "CERTIFICATE_VERIFY_FAILED" in err_str or "certificate verify failed" in err_str:
+            print(f"{YELLOW}⚠ Standard SSL verify failed (corporate TLS inspection / ZCC detected). Retrying in proxy mode...{RESET}")
+            insecure_ctx = build_ssl_context(insecure=True)
+            try:
+                with urllib.request.urlopen(req, context=insecure_ctx, timeout=15) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                    if "access_token" in body:
+                        print(f"{GREEN}✓ Authentication successful (corporate proxy mode: insecure_skip_verify = true enabled){RESET}\n")
+                        return True, True
+            except Exception as e2:
+                print(f"{RED}✗ Pre-flight validation failed: {e2}{RESET}\n")
+                return False, False
+        else:
+            print(f"{RED}✗ Pre-flight validation failed: {e}{RESET}")
+            print(f"{YELLOW}Please double-check your Client ID, Secret, and Vanity domain.{RESET}\n")
+            return False, False
+    return False, False
+
+
+def get_active_cloud_dir(interactive: bool = False, target_arg: str = "") -> tuple:
+    mode = "end-to-end"
+    if os.path.exists(CONFIG_CACHE):
+        try:
+            with open(CONFIG_CACHE, "r") as f:
+                c = json.load(f)
+                saved_dir = c.get("scenario_dir", "")
+                if saved_dir and os.path.exists(os.path.join(REPO_ROOT, saved_dir, "terraform.tfvars")):
+                    return "aws", os.path.join(REPO_ROOT, saved_dir)
+                dmode = str(c.get("deploy_mode", "1"))
+                mode_map = {
+                    "1": "end-to-end",
+                    "2": "gateway-only",
+                    "3": "consumer-brownfield",
+                    "4": "poc-sandbox"
+                }
+                candidate = mode_map.get(dmode, "end-to-end")
+                if os.path.exists(os.path.join(REPO_ROOT, candidate, "terraform.tfvars")):
+                    return "aws", os.path.join(REPO_ROOT, candidate)
+        except Exception:
+            pass
+
+    for candidate in ["end-to-end", "gateway-only", "consumer-brownfield", "poc-sandbox"]:
+        if os.path.exists(os.path.join(REPO_ROOT, candidate, "terraform.tfvars")):
+            return "aws", os.path.join(REPO_ROOT, candidate)
+
+    target_platform = "aws"
+    return target_platform, os.path.join(REPO_ROOT, mode)
+
+
+# --- GCP Discovery -----------------------------------------------------------
+def get_available_aws_profiles() -> dict:
+    """Parses AWS config to discover available AWS profiles and account associations."""
+    profiles = {}
+    config_path = os.environ.get("AWS_CONFIG_FILE", os.path.expanduser("~/.aws/config"))
+    if os.path.exists(config_path):
+        current = None
+        try:
+            with open(config_path, "r") as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith("[profile ") and line.endswith("]"):
+                        current = line[9:-1].strip()
+                        profiles[current] = {}
+                    elif line == "[default]":
+                        current = "default"
+                        profiles[current] = {}
+                    elif current and "=" in line:
+                        k, v = line.split("=", 1)
+                        k = k.strip()
+                        v = v.strip()
+                        if k in ("sso_account_id", "region"):
+                            profiles[current][k] = v
+        except Exception:
+            pass
+    return profiles
+
+
+def check_and_login_aws_profile(profile: str) -> bool:
+    """Checks if AWS profile session is valid. If expired, prompts and executes aws sso login."""
+    if not profile or not shutil.which("aws"):
+        return True
+    env = os.environ.copy()
+    env["AWS_PROFILE"] = profile
+    cmd = ["aws", "sts", "get-caller-identity", "--output", "json"]
+    try:
+        res = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+        if res.returncode == 0:
+            return True
+    except Exception:
+        pass
+
+    # Quick retry once for transient proxy latency
+    try:
+        time.sleep(1)
+        res = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+        if res.returncode == 0:
+            return True
+    except Exception:
+        pass
+
+    err = res.stderr.strip() if 'res' in locals() else "Timeout"
+    print(f"\n{YELLOW}⚠ AWS session for profile '{profile}' is expired or unauthorized: {err}{RESET}")
+    if not sys.stdin.isatty():
+        return False
+    ans = prompt_input(f"Run 'aws sso login --profile {profile}' now? (y/n)", default="y")
+    if ans.lower() in ("y", "yes"):
+        print(f"\n{CYAN}--> Running 'aws sso login --profile {profile}'...{RESET}")
+        login_res = subprocess.run(["aws", "sso", "login", f"--profile={profile}"])
+        if login_res.returncode == 0:
+            res2 = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+            if res2.returncode == 0:
+                data = json.loads(res2.stdout)
+                arn = data.get("Arn", "unknown")
+                print(f"{GREEN}✓ Successfully authenticated via AWS SSO as: {arn}{RESET}\n")
+                return True
+            else:
+                print(f"{RED}✗ Authentication still failing after login: {res2.stderr.strip()}{RESET}\n")
+    return False
+
+
+def resolve_aws_profile(account_id: str = "") -> str:
+    """Auto-picks the best matching AWS profile, asks for user confirmation, or offers a switch menu."""
+    profiles = get_available_aws_profiles()
+    auto_picked = os.environ.get("AWS_PROFILE", "")
+
+    # If no env variable, match by account_id in discovered profiles
+    if not auto_picked and account_id and profiles:
+        for name, details in profiles.items():
+            if details.get("sso_account_id") == account_id:
+                auto_picked = name
+                break
+
+    if not auto_picked:
+        if "default" in profiles:
+            auto_picked = "default"
+        elif profiles:
+            auto_picked = list(profiles.keys())[0]
+
+    if auto_picked:
+        acc_info = ""
+        if auto_picked in profiles and profiles[auto_picked].get("sso_account_id"):
+            acc_info = f" (Account: {profiles[auto_picked]['sso_account_id']})"
+        confirm = prompt_input(f"Detected AWS Profile '{auto_picked}'{acc_info}. Use this profile? (y/n)", default="y")
+        if confirm.lower() in ("y", "yes"):
+            print(f"{GREEN}✓ Using AWS Profile: {auto_picked}{RESET}\n")
+            check_and_login_aws_profile(auto_picked)
+            return auto_picked
+
+    # If user declined or auto-pick failed, display list of all available profiles
+    if profiles:
+        print(f"\n{BOLD}Available AWS Profiles on system:{RESET}")
+        prof_keys = list(profiles.keys())
+        for idx, name in enumerate(prof_keys, 1):
+            info = []
+            if profiles[name].get("sso_account_id"):
+                info.append(f"Account: {profiles[name]['sso_account_id']}")
+            if profiles[name].get("region"):
+                info.append(f"Region: {profiles[name]['region']}")
+            info_str = f" ({', '.join(info)})" if info else ""
+            print(f"  [{idx}] {name}{info_str}")
+
+        choice = prompt_input("Select profile number or enter profile name", default=prof_keys[0])
+        try:
+            selected = prof_keys[int(choice) - 1]
+        except Exception:
+            selected = choice
+        print(f"{GREEN}✓ Using AWS Profile: {selected}{RESET}\n")
+        check_and_login_aws_profile(selected)
+        return selected
+    else:
+        prof = prompt_input("Enter AWS Profile name", default="default")
+        check_and_login_aws_profile(prof)
+        return prof
+
+
+def discover_aws_vpcs(region: str, profile: str = "") -> list:
+    """Returns list of VPC dicts: [{Id, Name, Cidr}, ...] or falls back gracefully."""
+    if not shutil.which("aws"):
+        return []
+    try:
+        cmd = ["aws", "ec2", "describe-vpcs", f"--region={region}", "--query", "Vpcs[*].{Id:VpcId,Cidr:CidrBlock,Name:Tags[?Key=='Name']|[0].Value}", "--output", "json"]
+        if profile:
+            cmd.append(f"--profile={profile}")
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=12)
+        if res.returncode == 0:
+            data = json.loads(res.stdout)
+            if isinstance(data, list) and data:
+                return data
+        # Fallback for older AWS CLI v1
+        cmd_simple = ["aws", "ec2", "describe-vpcs", f"--region={region}", "--query", "Vpcs[*].VpcId", "--output", "text"]
+        if profile:
+            cmd_simple.append(f"--profile={profile}")
+        res_simple = subprocess.run(cmd_simple, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        if res_simple.returncode == 0:
+            ids = res_simple.stdout.strip().split()
+            return [{"Id": i, "Name": None, "Cidr": None} for i in ids if i]
+    except Exception:
+        pass
+    return []
+
+
+def discover_aws_subnets(vpc_id: str, region: str, profile: str = "") -> list:
+    """Returns list of Subnet dicts: [{Id, AZ, Cidr, Name}, ...] or falls back gracefully."""
+    if not shutil.which("aws"):
+        return []
+    try:
+        cmd = [
+            "aws", "ec2", "describe-subnets",
+            f"--region={region}",
+            f"--filters=Name=vpc-id,Values={vpc_id}",
+            "--query", "Subnets[*].{Id:SubnetId,AZ:AvailabilityZone,AZId:AvailabilityZoneId,Cidr:CidrBlock,Name:Tags[?Key=='Name']|[0].Value}",
+            "--output", "json"
+        ]
+        if profile:
+            cmd.append(f"--profile={profile}")
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=12)
+        if res.returncode == 0:
+            data = json.loads(res.stdout)
+            if isinstance(data, list) and data:
+                return data
+        # Fallback for older AWS CLI v1
+        cmd_simple = ["aws", "ec2", "describe-subnets", f"--region={region}", f"--filters=Name=vpc-id,Values={vpc_id}", "--query", "Subnets[*].SubnetId", "--output", "text"]
+        if profile:
+            cmd_simple.append(f"--profile={profile}")
+        res_simple = subprocess.run(cmd_simple, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        if res_simple.returncode == 0:
+            ids = res_simple.stdout.strip().split()
+            return [{"Id": i, "AZ": None, "Cidr": None, "Name": None} for i in ids if i]
+    except Exception:
+        pass
+    return []
+
+
+def discover_aws_region_azs(region: str, profile: str = "") -> list:
+    """Returns all available Availability Zones in the region with their physical Zone IDs: [{ZoneName, ZoneId}, ...]."""
+    if not shutil.which("aws"):
+        return []
+    try:
+        cmd = ["aws", "ec2", "describe-availability-zones", f"--region={region}", "--output", "json"]
+        if profile:
+            cmd.append(f"--profile={profile}")
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        if res.returncode == 0:
+            data = json.loads(res.stdout)
+            azs = [
+                {"ZoneName": item["ZoneName"], "ZoneId": item["ZoneId"]}
+                for item in data.get("AvailabilityZones", [])
+                if item.get("State") == "available"
+            ]
+            return sorted(azs, key=lambda x: x["ZoneName"])
+    except Exception:
+        pass
+    return []
+
+
+def get_supported_ztgw_letter_zones(region: str, profile: str = "") -> list:
+    """Finds which letter Availability Zones in this AWS account map to Zscaler's physical deployment zones."""
+    if not shutil.which("aws"):
+        return []
+    try:
+        cmd = ["aws", "ec2", "describe-availability-zones", f"--region={region}", "--output", "json"]
+        if profile:
+            cmd.append(f"--profile={profile}")
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        if res.returncode == 0:
+            data = json.loads(res.stdout)
+            supported = []
+            for item in data.get("AvailabilityZones", []):
+                zid = item.get("ZoneId", "").lower()
+                zname = item.get("ZoneName", "")
+                if region == "us-east-1":
+                    if zid in ("use1-az1", "use1-az5", "use1-az2"):
+                        supported.append(zname)
+                else:
+                    if zid.endswith("-az1") or zid.endswith("-az2"):
+                        supported.append(zname)
+            return sorted(supported)
+    except Exception:
+        pass
+    return []
+
+
+def export_aws_profile_credentials(profile: str) -> dict:
+    """Exports active STS temporary credentials from AWS CLI so Terraform / Go SDK never fails on SSO cache mismatches."""
+    if not shutil.which("aws"):
+        return {}
+    try:
+        cmd = ["aws", "configure", "export-credentials", f"--profile={profile}"]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        if res.returncode == 0:
+            return json.loads(res.stdout)
+    except Exception:
+        pass
+    return {}
+
+
+def discover_aws_route_tables(vpc_id: str, region: str, profile: str = "") -> list:
+    """Returns list of Route Table dicts: [{Id, Name, Main, DefaultRouteTarget}, ...] or falls back gracefully."""
+    if not shutil.which("aws"):
+        return []
+    try:
+        cmd = [
+            "aws", "ec2", "describe-route-tables",
+            f"--region={region}",
+            f"--filters=Name=vpc-id,Values={vpc_id}",
+            "--query", "RouteTables[*].{Id:RouteTableId,Name:Tags[?Key=='Name']|[0].Value,Main:Associations[?Main==`true`]|[0].Main,Routes:Routes}",
+            "--output", "json"
+        ]
+        if profile:
+            cmd.append(f"--profile={profile}")
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=12)
+        if res.returncode == 0:
+            raw_data = json.loads(res.stdout)
+            if isinstance(raw_data, list) and raw_data:
+                result = []
+                for item in raw_data:
+                    rt_id = item.get("Id")
+                    rt_name = item.get("Name")
+                    is_main = item.get("Main")
+                    target = None
+                    for r in item.get("Routes", []):
+                        if r.get("DestinationCidrBlock") == "0.0.0.0/0":
+                            target = (
+                                r.get("GatewayId")
+                                or r.get("NatGatewayId")
+                                or r.get("TransitGatewayId")
+                                or r.get("VpcEndpointId")
+                                or r.get("NetworkInterfaceId")
+                                or r.get("CarrierGatewayId")
+                                or r.get("LocalGatewayId")
+                            )
+                            break
+                    result.append({
+                        "Id": rt_id,
+                        "Name": rt_name,
+                        "Main": is_main,
+                        "DefaultRouteTarget": target
+                    })
+                return result
+        # Fallback for older AWS CLI v1
+        cmd_simple = ["aws", "ec2", "describe-route-tables", f"--region={region}", f"--filters=Name=vpc-id,Values={vpc_id}", "--query", "RouteTables[*].RouteTableId", "--output", "text"]
+        if profile:
+            cmd_simple.append(f"--profile={profile}")
+        res_simple = subprocess.run(cmd_simple, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        if res_simple.returncode == 0:
+            ids = res_simple.stdout.strip().split()
+            return [{"Id": i, "Name": None, "Main": None, "DefaultRouteTarget": None} for i in ids if i]
+    except Exception:
+        pass
+    return []
+
+
+def check_gcp_vpc_enforcement_order(project_id: str, vpc_name: str):
+    """Checks if GCP VPC has networkFirewallPolicyEnforcementOrder = BEFORE_CLASSIC_FIREWALL."""
+    if not shutil.which("gcloud"):
+        return
+    try:
+        cmd = ["gcloud", "compute", "networks", "describe", vpc_name, f"--project={project_id}", "--format=value(networkFirewallPolicyEnforcementOrder)"]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        if res.returncode == 0:
+            order = res.stdout.strip()
+            if order and order != "BEFORE_CLASSIC_FIREWALL":
+                print(f"\n{YELLOW}⚠ Notice: VPC '{vpc_name}' has networkFirewallPolicyEnforcementOrder = '{order}'.{RESET}")
+                print(f"  For Google Cloud NSI to evaluate firewall policy rules before classic VPC rules, run:")
+                print(f"  {CYAN}gcloud compute networks update {vpc_name} --project={project_id} --network-firewall-policy-enforcement-order=BEFORE_CLASSIC_FIREWALL{RESET}\n")
+    except Exception:
+        pass
+
+
+def verify_aws_permissions(region: str, profile: str = "", access_key: str = "", secret_key: str = "", session_token: str = ""):
+    """Performs a pre-flight STS identity and EC2 permission check for AWS."""
+    print(f"\n{CYAN}--> Checking AWS credentials and permissions in {region}...{RESET}")
+    if not shutil.which("aws"):
+        print(f"{YELLOW}⚠ 'aws' CLI not found. Skipping AWS permission pre-flight check.{RESET}\n")
+        return
+
+    env = os.environ.copy()
+    if access_key and secret_key:
+        env["AWS_ACCESS_KEY_ID"] = access_key
+        env["AWS_SECRET_ACCESS_KEY"] = secret_key
+        if session_token:
+            env["AWS_SESSION_TOKEN"] = session_token
+    elif profile:
+        env["AWS_PROFILE"] = profile
+
+    try:
+        cmd_sts = ["aws", "sts", "get-caller-identity", "--output", "json"]
+        res_sts = subprocess.run(cmd_sts, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        if res_sts.returncode != 0 and profile:
+            # Session expired: prompt and log in
+            if check_and_login_aws_profile(profile):
+                res_sts = subprocess.run(cmd_sts, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+
+        if res_sts.returncode == 0:
+            data = json.loads(res_sts.stdout)
+            arn = data.get("Arn", "unknown")
+            print(f"{GREEN}✓ Authenticated as: {arn}{RESET}")
+            cmd_ec2 = ["aws", "ec2", "describe-vpcs", f"--region={region}", "--max-results=5"]
+            res_ec2 = subprocess.run(cmd_ec2, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+            if res_ec2.returncode == 0:
+                print(f"{GREEN}✓ EC2 Network permissions verified in {region}{RESET}\n")
+            else:
+                print(f"{YELLOW}⚠ Warning: Could not describe VPCs in {region}: {res_ec2.stderr.strip()}{RESET}\n")
+        else:
+            print(f"{RED}✗ AWS Authentication check failed: {res_sts.stderr.strip()}{RESET}\n")
+    except Exception as e:
+        print(f"{YELLOW}ℹ AWS permission pre-check skipped: {e}{RESET}\n")
+
+
+def configure_aws(client_id, client_secret, vanity, cloud, insecure_skip_verify: bool = False, deploy_mode: str = "1"):
+    mode_map = {
+        "1": "end-to-end",
+        "2": "gateway-only",
+        "3": "consumer-brownfield",
+        "4": "poc-sandbox"
+    }
+    scenario_dir = mode_map.get(deploy_mode, "end-to-end")
+    target_dir = os.path.join(REPO_ROOT, scenario_dir)
+    tfvars_file = os.path.join(target_dir, "terraform.tfvars")
+
+    deploy_ztgw = deploy_mode in ("1", "2")
+    deploy_consumer = deploy_mode in ("1", "3")
+
+    existing_ep = ""
+    if deploy_mode in ("3", "4") or not deploy_ztgw:
+        print(f"\n{BOLD}Consumer Configuration{RESET}")
+        existing_ep = prompt_input("Existing Gateway Load Balancer Endpoint Service Name (com.amazonaws.vpce...)")
+
+    print(f"\n{BOLD}Deployment Topology Selection:{RESET}")
+    print("  [1] Dedicated (1:1)       — Protect a single workload VPC (Isolated)")
+    print(f"      {CYAN}• 1 Gateway per VPC: Zero cross-VPC blast radius, independent scaling.{RESET}")
+    print("  [2] Shared (Multi-Account) — Protect multiple AWS accounts with one shared ZTGW")
+    print(f"      {CYAN}• Maximum cost efficiency: 1 gateway shared across accounts via GWLB without peering.{RESET}")
+    print("  [3] Hub-and-Spoke         — Protect an Inspection VPC with AWS Transit Gateway (TGW)")
+    print(f"      {CYAN}• Spoke VPCs route through a central inspection transit hub before reaching ZTGW.{RESET}")
+    topo_choice = prompt_input("Select Topology", default="1")
+
+    print(f"\n{BOLD}Amazon Web Services (AWS) Environment Settings{RESET}")
+    account_id = prompt_input("Primary Customer 12-digit AWS Account ID")
+
+    profiles = get_available_aws_profiles()
+    has_env_creds = bool(os.environ.get("AWS_ACCESS_KEY_ID"))
+
+    print(f"\n{BOLD}AWS Authentication Method:{RESET}")
+    if profiles:
+        print("  [1] AWS Profile (SSO / ~/.aws/config) [Recommended for local CLI]")
+        print("  [2] Static Credentials (Access Key ID & Secret Access Key)")
+        print("  [3] IAM Role / Cloud Identity (EC2 Instance Profile, EKS IRSA, or Env Vars) [Recommended for CI/CD & EC2]")
+        auth_choice = prompt_input("Enter selection (1, 2, or 3)", default="1")
+    else:
+        print("  [1] Static Credentials (Access Key ID & Secret Access Key)")
+        print("  [2] IAM Role / Cloud Identity (EC2 Instance Profile, EKS IRSA, or Env Vars) [No profile required]")
+        auth_choice_raw = prompt_input("Enter selection (1 or 2)", default="2" if has_env_creds else "1")
+        auth_choice = "2" if auth_choice_raw == "1" else "3"
+
+    aws_profile = ""
+    access_key = ""
+    secret_key = ""
+    session_token = ""
+
+    if auth_choice == "2":
+        access_key = prompt_input("AWS Access Key ID")
+        secret_key = prompt_input("AWS Secret Access Key", secret=True)
+        session_token = prompt_input("AWS Session Token (optional, for temporary STS credentials)", secret=True)
+    elif auth_choice == "3":
+        print(f"{CYAN}--> Using default AWS credential provider chain (IAM Instance Profile, EKS IRSA, or Environment Variables){RESET}")
+    else:
+        aws_profile = resolve_aws_profile(account_id)
+
+    region = prompt_input("AWS Region", default="us-west-2")
+    verify_aws_permissions(region, profile=aws_profile, access_key=access_key, secret_key=secret_key, session_token=session_token)
+    gateway_name = prompt_input("ZTGW Name", default=f"aws-ztgw-{region}") if deploy_ztgw else "existing-ztgw"
+
+    vpc_id = ""
+    subnets_str = "[]"
+    route_table = ""
+
+    if deploy_consumer:
+        # 1. Discover VPCs with Name tags and CIDRs
+        discovered_vpcs = discover_aws_vpcs(region, profile=aws_profile)
+        if discovered_vpcs:
+            print(f"\n{CYAN}Discovered existing VPCs in {region} (Profile: {aws_profile}):{RESET}")
+            for idx, v in enumerate(discovered_vpcs, 1):
+                v_name = f" — {v['Name']}" if v.get("Name") else ""
+                v_cidr = f" (CIDR: {v['Cidr']})" if v.get("Cidr") else ""
+                print(f"  [{idx}] {v['Id']}{v_name}{v_cidr}")
+            vpc_choice = prompt_input("Select VPC number, enter ID, or Name", default=discovered_vpcs[0]["Id"])
+            vpc_id = vpc_choice
+            try:
+                num = int(vpc_choice)
+                vpc_id = discovered_vpcs[num - 1]["Id"]
+            except Exception:
+                for v in discovered_vpcs:
+                    if v.get("Name") == vpc_choice:
+                        vpc_id = v["Id"]
+                        break
+        else:
+            print(f"{YELLOW}ℹ AWS CLI discovery unavailable or returned no VPCs. Defaulting to manual input.{RESET}")
+            vpc_id = prompt_input("Customer VPC ID (e.g. vpc-0123456789abcdef0)")
+
+        # 2. Discover Subnets and check compatibility with Zscaler physical deployment zones
+        supported_ztgw_azs = get_supported_ztgw_letter_zones(region, profile=aws_profile)
+        if supported_ztgw_azs:
+            print(f"\n{CYAN}--> In this AWS account, Zscaler ZTGW in {region} operates in Availability Zones: {BOLD}{', '.join(supported_ztgw_azs)}{RESET}")
+
+        discovered_subnets = discover_aws_subnets(vpc_id, region, profile=aws_profile)
+        selected_subnets = []
+        if discovered_subnets:
+            def subnet_sort_key(s):
+                name = (s.get("Name") or "").lower()
+                pref = 0
+                if any(k in name for k in ("endpoint", "gwlb", "ztgw", "vpce", "ingress")):
+                    pref = -1
+                elif any(k in name for k in ("workload", "wl", "app", "db", "compute")):
+                    pref = 1
+                return (pref, s.get("AZ", ""), name, s.get("Id", ""))
+
+            compatible_subnets = [s for s in discovered_subnets if not supported_ztgw_azs or s.get("AZ") in supported_ztgw_azs]
+            compatible_subnets.sort(key=subnet_sort_key)
+            unsupported_subnets = [s for s in discovered_subnets if supported_ztgw_azs and s.get("AZ") not in supported_ztgw_azs]
+
+            if compatible_subnets:
+                print(f"\n{CYAN}Subnets compatible to host the ZTGW Endpoint (in {', '.join(supported_ztgw_azs)}):{RESET}")
+                for idx, sub in enumerate(compatible_subnets, 1):
+                    s_name = f" — {sub['Name']}" if sub.get("Name") else ""
+                    s_az = sub.get("AZ", "")
+                    s_cidr = f", CIDR: {sub.get('Cidr')}" if sub.get("Cidr") else ""
+                    tag_warn = ""
+                    if any(k in (sub.get("Name") or "").lower() for k in ("workload", "wl", "app", "db", "compute")):
+                        tag_warn = f" {YELLOW}[Workload Subnet]{RESET}"
+                    print(f"  [{idx}] {sub['Id']}{s_name} (AZ: {s_az}{s_cidr}){tag_warn} {GREEN}[Compatible]{RESET}")
+
+            if unsupported_subnets:
+                print(f"\n{YELLOW}ℹ NOTE: Subnets in other zones cannot host the endpoint interface because Zscaler has no physical dataplane in those AZs:{RESET}")
+                for sub in unsupported_subnets:
+                    s_name = f" — {sub['Name']}" if sub.get("Name") else ""
+                    print(f"    • {sub['Id']}{s_name} (AZ: {sub.get('AZ')})")
+                print(f"  Workloads in those zones will automatically route their outbound traffic across the VPC to this endpoint.\n")
+
+            # Default to 1 subnet per unique supported AZ
+            default_picks = []
+            seen_azs = set()
+            for idx, sub in enumerate(compatible_subnets, 1):
+                az = sub.get("AZ")
+                if az and az not in seen_azs:
+                    seen_azs.add(az)
+                    default_picks.append(str(idx))
+                if len(seen_azs) >= 2:
+                    break
+
+            sub_default = ",".join(default_picks) if default_picks else "1"
+
+            while True:
+                sub_choice = prompt_input("Select subnet number(s) to host the GWLB endpoint (comma-separated, min 1 per AZ)", default=sub_default)
+                selected_subnets = []
+                incompatible_err = []
+                for part in sub_choice.split(","):
+                    part = part.strip()
+                    matched = None
+                    try:
+                        matched = compatible_subnets[int(part) - 1]
+                    except Exception:
+                        for s in discovered_subnets:
+                            if s["Id"] == part or s.get("Name") == part:
+                                matched = s
+                                break
+                    if matched:
+                        if supported_ztgw_azs and matched.get("AZ") not in supported_ztgw_azs:
+                            incompatible_err.append(f"{matched['Id']} ({matched.get('AZ')})")
+                        else:
+                            selected_subnets.append(matched["Id"])
+                    elif part:
+                        selected_subnets.append(part)
+
+                if incompatible_err:
+                    print(f"\n{RED}✗ Incompatible subnet selected:{RESET} {', '.join(incompatible_err)}")
+                    print(f"  Zscaler ZTGW in {region} only supports Availability Zones: {BOLD}{', '.join(supported_ztgw_azs)}{RESET} in this account.")
+                    print(f"  AWS will reject GWLB endpoint creation in other AZs. Please select only compatible subnets.\n")
+                    continue
+                break
+
+            # Validate AZ uniqueness for GWLB endpoint
+            az_map = {}
+            for s_id in selected_subnets:
+                for s_obj in discovered_subnets:
+                    if s_obj["Id"] == s_id and s_obj.get("AZ"):
+                        az = s_obj["AZ"]
+                        if az in az_map:
+                            print(f"{YELLOW}⚠ Warning: Subnets '{az_map[az]}' and '{s_id}' are both in Availability Zone '{az}'.{RESET}")
+                            print(f"  AWS Gateway Load Balancer Endpoints require at most 1 subnet per AZ.")
+                        else:
+                            az_map[az] = s_id
+                        break
+
+            subnets_str = json.dumps(selected_subnets)
+        else:
+            print(f"{YELLOW}ℹ Subnet discovery unavailable. Defaulting to manual input.{RESET}")
+            subnets_str = prompt_input("Endpoint Subnet IDs (JSON list, minimum 1 per AZ)", default='["subnet-0aaa...", "subnet-0bbb..."]')
+
+        # 3. Discover Route Tables with Name tags and Main association
+        discovered_rts = discover_aws_route_tables(vpc_id, region, profile=aws_profile)
+        backup_routes = {}
+        overwrite_confirmed = True
+
+        if discovered_rts:
+            print(f"\n{CYAN}Discovered Route Tables in {vpc_id}:{RESET}")
+            for idx, rt in enumerate(discovered_rts, 1):
+                rt_name = f" — {rt['Name']}" if rt.get("Name") else (" [Main VPC Route Table]" if rt.get("Main") else "")
+                warn_rt = ""
+                if rt.get("DefaultRouteTarget"):
+                    warn_rt = f" {YELLOW}(Has existing 0.0.0.0/0 route -> {rt['DefaultRouteTarget']}){RESET}"
+                print(f"  [{idx}] {rt['Id']}{rt_name}{warn_rt}")
+
+            rt_choice = prompt_input("Select route table number(s) to steer to ZTGW (comma-separated)", default="1")
+            selected_rts = []
+            for part in rt_choice.split(","):
+                part = part.strip()
+                try:
+                    selected_rts.append(discovered_rts[int(part) - 1]["Id"])
+                except Exception:
+                    for rt in discovered_rts:
+                        if rt["Id"] == part or rt.get("Name") == part:
+                            selected_rts.append(rt["Id"])
+                            break
+                    else:
+                        if part:
+                            selected_rts.append(part)
+
+            for r_id in selected_rts:
+                for rt in discovered_rts:
+                    if rt["Id"] == r_id and rt.get("DefaultRouteTarget"):
+                        target = rt["DefaultRouteTarget"]
+                        backup_routes[r_id] = target
+
+            route_table_ids_json = json.dumps(selected_rts)
+        else:
+            print(f"{YELLOW}ℹ Route table discovery unavailable. Defaulting to manual input.{RESET}")
+            rt_input = prompt_input("Workload Route Table ID to steer to ZTGW (e.g. rtb-0123456789abcdef0)")
+            route_table_ids_json = json.dumps([rt_input] if rt_input else [])
+
+    # Set physical Availability Zones for ZTGW deployment (minimum 2 physical zones for HA)
+    all_azs = discover_aws_region_azs(region, profile=aws_profile)
+    target_azs = []
+    for a in all_azs:
+        zid = a.get("ZoneId", "").lower()
+        if zid.endswith("-az1") or zid.endswith("-az2"):
+            if zid not in target_azs:
+                target_azs.append(zid)
+    if len(target_azs) < 2 and all_azs:
+        for a in all_azs:
+            zid = a.get("ZoneId", "").lower()
+            if zid not in target_azs:
+                target_azs.append(zid)
+            if len(target_azs) >= 2:
+                break
+    if len(target_azs) < 2:
+        target_azs = ["use1-az1", "use1-az2"]
+
+    azs_formatted = "[\n  " + ",\n  ".join([f'"{z}"' for z in target_azs]) + "\n]"
+
+    if deploy_mode == "2":
+        content = f"""# Auto-generated by ./ztgw configure for AWS (Mode 2: Gateway Only)
+aws_region               = "{region}"
+gateway_name             = "{gateway_name}"
+location_name            = "{gateway_name}"
+availability_zones       = {azs_formatted}
+customer_aws_account_ids = ["{account_id}"]
+
+client_id                = "{client_id}"
+client_secret            = "{client_secret}"
+vanity_domain            = "{vanity}"
+cloud                    = "{cloud}"
+"""
+    elif deploy_mode == "3":
+        content = f"""# Auto-generated by ./ztgw configure for AWS (Mode 3: Consumer Brownfield)
+aws_region                = "{region}"
+customer_vpc_id           = "{vpc_id}"
+vpc_id                    = "{vpc_id}"
+endpoint_subnet_ids       = {subnets_str}
+workload_route_table_ids  = {route_table_ids_json}
+overwrite_existing_routes = {"true" if overwrite_confirmed else "false"}
+endpoint_service_name     = "{existing_ep}"
+"""
+    elif deploy_mode == "4":
+        content = f"""# Auto-generated by ./ztgw configure for AWS (Mode 4: POC Sandbox)
+aws_region            = "{region}"
+physical_az_id        = "{target_azs[0]}"
+endpoint_service_name = "{existing_ep}"
+"""
+    else:
+        content = f"""# Auto-generated by ./ztgw configure for AWS (Mode 1: End-to-End)
+aws_region              = "{region}"
+customer_aws_account_id = "{account_id}"
+deploy_ztgw             = true
+deploy_consumer         = true
+insecure_skip_verify    = {"true" if insecure_skip_verify else "false"}
+
+gateway_name            = "{gateway_name}"
+location_name           = "{gateway_name}"
+availability_zones      = {azs_formatted}
+
+client_id               = "{client_id}"
+client_secret           = "{client_secret}"
+vanity_domain           = "{vanity}"
+cloud                   = "{cloud}"
+
+customer_vpc_id              = "{vpc_id}"
+endpoint_subnet_ids          = {subnets_str}
+create_dedicated_route_table = false
+workload_subnet_ids          = []
+workload_route_table_ids     = {route_table_ids_json}
+overwrite_existing_routes    = {"true" if overwrite_confirmed else "false"}
+"""
+
+    os.makedirs(target_dir, exist_ok=True)
+    with open(tfvars_file, "w") as f:
+        f.write(content)
+    os.chmod(tfvars_file, 0o600)
+
+    cache_data = {
+        "cloud_platform": "aws",
+        "topology": topo_choice,
+        "deploy_mode": deploy_mode,
+        "scenario_dir": scenario_dir,
+        "aws_profile": aws_profile,
+        "backup_routes": backup_routes if 'backup_routes' in locals() else {},
+    }
+    if access_key and secret_key:
+        cache_data["aws_access_key_id"] = access_key
+        cache_data["aws_secret_access_key"] = secret_key
+        if session_token:
+            cache_data["aws_session_token"] = session_token
+
+    with open(CONFIG_CACHE, "w") as f:
+        json.dump(cache_data, f)
+    os.chmod(CONFIG_CACHE, 0o600)
+
+    print(f"\n{GREEN}✓ Generated secure configuration for AWS:{RESET} {tfvars_file}")
+
+
+def configure_wizard():
+    banner()
+    print(f"{YELLOW}Interactive Configuration Wizard for AWS ZTGW{RESET}\n")
+
+    # Platform is fixed to AWS in this repository
+    platform = "aws"
+
+    # 1. Select Deployment Mode
+    print(f"{BOLD}Select Deployment Mode:{RESET}")
+    print("  [1] Full Deployment   — Provision ZTGW + wire cloud consumer plumbing (Recommended)")
+    print(f"      {CYAN}• Deploys managed gateway in Zscaler and attaches your customer VPC in a single step.{RESET}")
+    print("  [2] ZTGW Only         — Provision ZTGW in Zscaler and output connection handle (IDG/Endpoint Service)")
+    print(f"      {CYAN}• Best for InfoSec teams creating central gateways without managing customer VPCs.{RESET}")
+    print("  [3] Consumer Only     — Connect an existing ZTGW to customer VPC(s)")
+    print(f"      {CYAN}• Best for App/Cloud teams connecting VPCs using an existing IDG or Endpoint Service.{RESET}")
+    print("  [4] Greenfield Sandbox— Deploy isolated POC test lab (VPC + NAT + VMs)")
+    print(f"      {CYAN}• Complete sandbox environment to test traffic exiting through Zscaler.{RESET}")
+    mode_choice = prompt_input("Enter selection (1, 2, 3, or 4)", default="1")
+
+    client_id = ""
+    client_secret = ""
+    vanity = ""
+    cloud = ""
+    used_insecure = False
+
+    if mode_choice in ("1", "2"):
+        # Zscaler OneAPI Credentials needed
+        print(f"\n{BOLD}Zscaler OneAPI Credentials (for native ZTC Provider){RESET}")
+        env_cid = os.environ.get("ZSCALER_CLIENT_ID")
+        env_sec = os.environ.get("ZSCALER_CLIENT_SECRET")
+        env_van = os.environ.get("ZSCALER_VANITY_DOMAIN")
+        env_cld = os.environ.get("ZSCALER_CLOUD", "zscaler")
+
+        if env_cid and env_sec and env_van:
+            print(f"{GREEN}✓ Detected Zscaler credentials in environment (ZSCALER_CLIENT_ID: {env_cid[:8]}...){RESET}")
+            ans = prompt_input("Use credentials from environment? (y/n)", default="y")
+            if ans.lower() in ("y", "yes"):
+                client_id, client_secret, vanity, cloud = env_cid, env_sec, env_van, env_cld
+
+        if not client_id:
+            vanity = prompt_input("Zscaler Vanity Domain (e.g. acme for acme.zslogin.net)")
+            clouds = ["zscaler", "zscalerbeta", "zscalerone", "zscalertwo", "zscalerthree"]
+            print(f"Available Clouds: {', '.join(clouds)}")
+            cloud = prompt_input("Zscaler Cloud", default="zscaler")
+            client_id = prompt_input("Zscaler Client ID")
+            client_secret = prompt_input("Zscaler Client Secret", secret=True)
+
+            cloud_norm = cloud.lower()
+            if cloud_norm.startswith("zscaler") and len(cloud_norm) > len("zscaler"):
+                suffix = cloud_norm[len("zscaler"):]
+                if suffix in ("beta", "one", "two", "three"):
+                    cloud = suffix
+
+            auth_valid, used_insecure = validate_oneapi_credentials(vanity, cloud, client_id, client_secret)
+            if not auth_valid and "--force" not in sys.argv:
+                print(f"{RED}✗ Pre-flight authentication check failed with Zscaler OneAPI. Aborting configuration.{RESET}")
+                print(f"{YELLOW}  (Pass --force to skip authentication check and write configuration anyway.){RESET}")
+                sys.exit(1)
+
+    configure_aws(client_id, client_secret, vanity, cloud, insecure_skip_verify=used_insecure, deploy_mode=mode_choice)
+
+    print(f"Setup complete! You can now run:\n  {CYAN}./ztgw plan{RESET} or {CYAN}./ztgw apply{RESET}\n")
+
+
+def get_cloud_urls(cloud: str, vanity: str, login_domain_override: str = "") -> tuple:
+    cloud = cloud.lower()
+    login_domain_map = {
+        "beta": "zsloginbeta.net",
+        "zscalerbeta": "zsloginbeta.net",
+        "gov": "zidentitygov.net",
+        "zscalergov": "zidentitygov.net",
+        "govus": "zidentitygov.us",
+    }
+    api_cloud_map = {
+        "zscaler": "zscaler",
+        "production": "zscaler",
+        "zscalerone": "zscalerone",
+        "one": "zscalerone",
+        "zscalertwo": "zscalertwo",
+        "two": "zscalertwo",
+        "zscalerthree": "zscalerthree",
+        "three": "zscalerthree",
+        "zscloud": "zscloud",
+        "zscalerbeta": "zscalerbeta",
+        "beta": "zscalerbeta",
+        "zscalergov": "zscalergov",
+        "gov": "zscalergov",
+        "govus": "zscalergovus",
+    }
+    login_domain = login_domain_override or login_domain_map.get(cloud, "zslogin.net")
+    token_url = f"https://{vanity}.{login_domain}/oauth2/v1/token"
+    target_cloud = api_cloud_map.get(cloud, "zscaler")
+    base_url = f"https://connector.{target_cloud}.net/api/v1"
+    return token_url, base_url
+
+
+def fetch_oneapi_token(vanity: str, cloud: str, client_id: str, client_secret: str, insecure: bool = False) -> str:
+    token_url, _ = get_cloud_urls(cloud, vanity)
+    data = urllib.parse.urlencode({
+        "grant_type": "client_credentials",
+        "client_id": client_id,
+        "client_secret": client_secret,
+    }).encode("utf-8")
+    req = urllib.request.Request(token_url, data=data, headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
+    ctx = build_ssl_context(insecure=insecure)
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            return body.get("access_token", "")
+    except Exception:
+        if insecure:
+            ctx_fb = build_ssl_context(insecure=True)
+            try:
+                with urllib.request.urlopen(req, context=ctx_fb, timeout=15) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                    return body.get("access_token", "")
+            except Exception:
+                pass
+    return ""
+
+
+def run_terraform(action: str, target_cloud: str = ""):
+    check_terraform_installed()
+    banner()
+
+    platform_name, active_dir = get_active_cloud_dir(interactive=True, target_arg=target_cloud)
+    tfvars_file = os.path.join(active_dir, "terraform.tfvars")
+
+    if not os.path.exists(tfvars_file) and action != "configure":
+        print(f"\n{YELLOW}Warning: {tfvars_file} not found.{RESET}")
+        print(f"Run {CYAN}./ztgw configure{RESET} first to set up {platform_name.upper()}.\n")
+        sys.exit(1)
+
+    print(f"\n{CYAN}Target Platform:{RESET} {BOLD}{platform_name.upper()}{RESET} ({active_dir})\n")
+
+    # 1. Initialize if needed
+    if not os.path.exists(os.path.join(active_dir, ".terraform")):
+        print(f"--> Initializing Terraform modules and providers...")
+        subprocess.run(["terraform", f"-chdir={active_dir}", "init"], check=True)
+
+    # 2. Run action
+    cmd = ["terraform", f"-chdir={active_dir}", action]
+    if action == "apply":
+        cmd.append("-auto-approve")
+    elif action == "destroy":
+        print(f"{BOLD}Teardown Scope for {platform_name.upper()}:{RESET}")
+        print("  [1] Full Teardown — Destroy cloud consumer VPC plumbing AND deprovision ZTGW in Zscaler")
+        print("  [2] Consumer Only — Disconnect cloud VPC endpoints/routes (keep ZTGW active in Zscaler)")
+        print("  [3] Cancel")
+        scope = prompt_input("Enter selection (1, 2, or 3)", default="1")
+        if scope in ("3", "c", "cancel"):
+            print("Teardown cancelled.")
+            sys.exit(0)
+        elif scope == "2":
+            consumer_module = "module.gwlb_consumer" if platform_name == "aws" else "module.nsi_consumer"
+            print(f"\n{CYAN}--> Tearing down consumer plumbing only ({consumer_module})...{RESET}")
+            cmd.extend(["-target", consumer_module, "-auto-approve"])
+        else:
+            confirm = input(f"\n{RED}{BOLD}Are you sure you want to completely destroy all {platform_name.upper()} ZTGW and cloud resources? (yes/no): {RESET}")
+            if confirm.lower() not in ("yes", "y"):
+                print("Teardown cancelled.")
+                sys.exit(0)
+            cmd.append("-auto-approve")
+
+    env = os.environ.copy()
+    # Force Go binaries (Terraform and AWS provider) to use OS resolver (cgo) instead of buggy/dead IPv6 DNS nameservers
+    env["GODEBUG"] = "netdns=cgo"
+    env["PYTHONUNBUFFERED"] = "1"
+    if os.path.exists(tfvars_file):
+        try:
+            with open(tfvars_file, "r") as f:
+                if "insecure_skip_verify = true" in f.read().lower():
+                    env["INSECURE_SKIP_VERIFY"] = "true"
+        except Exception:
+            pass
+
+    if platform_name == "aws":
+        active_profile = ""
+        if os.path.exists(CONFIG_CACHE):
+            try:
+                with open(CONFIG_CACHE) as f:
+                    cdata = json.load(f)
+                    active_profile = cdata.get("aws_profile", "")
+                    if cdata.get("aws_access_key_id"):
+                        env["AWS_ACCESS_KEY_ID"] = cdata["aws_access_key_id"]
+                        env["AWS_SECRET_ACCESS_KEY"] = cdata["aws_secret_access_key"]
+                        if cdata.get("aws_session_token"):
+                            env["AWS_SESSION_TOKEN"] = cdata["aws_session_token"]
+            except Exception:
+                pass
+
+        if not active_profile:
+            active_profile = env.get("AWS_PROFILE", "")
+
+        # When an AWS Profile (SSO) is selected, ALWAYS export fresh live STS credentials
+        if active_profile:
+            if not check_and_login_aws_profile(active_profile):
+                print(f"\n{RED}✗ Authentication Error: Cannot proceed with expired AWS SSO session for profile '{active_profile}'.{RESET}", flush=True)
+                print(f"  Please run: {CYAN}aws sso login --profile {active_profile}{RESET} and retry.\n", flush=True)
+                sys.exit(1)
+
+            creds = export_aws_profile_credentials(active_profile)
+            if creds.get("AccessKeyId"):
+                env["AWS_ACCESS_KEY_ID"] = creds["AccessKeyId"]
+                env["AWS_SECRET_ACCESS_KEY"] = creds["SecretAccessKey"]
+                if creds.get("SessionToken"):
+                    env["AWS_SESSION_TOKEN"] = creds["SessionToken"]
+                # Pop AWS_PROFILE so Go AWS SDK never reads expired ~/.aws/sso/cache/
+                env.pop("AWS_PROFILE", None)
+
+    print(f"--> Executing: {' '.join(cmd)}\n", flush=True)
+    sys.stdout.flush()
+
+    try:
+        subprocess.run(cmd, env=env, check=True)
+    except subprocess.CalledProcessError as e:
+        sys.exit(e.returncode)
+
+    if action == "destroy" and platform_name == "aws":
+        backup_routes = {}
+        if os.path.exists(CONFIG_CACHE):
+            try:
+                with open(CONFIG_CACHE) as f:
+                    backup_routes = json.load(f).get("backup_routes", {})
+            except Exception:
+                pass
+        if backup_routes:
+            print(f"\n{BOLD}============================================================{RESET}")
+            print(f"{YELLOW}{BOLD}          Post-Teardown Route Restoration Check{RESET}")
+            print(f"{BOLD}============================================================{RESET}")
+            for r_id, prev_target in backup_routes.items():
+                print(f"  • Route Table: {BOLD}{r_id}{RESET} (Previous 0.0.0.0/0 target: {CYAN}{prev_target}{RESET})")
+                ans = prompt_input(f"Restore original default route (0.0.0.0/0 -> {prev_target}) for {r_id}? (y/n)", default="y")
+                if ans.lower() in ("y", "yes"):
+                    target_flag = "--gateway-id" if prev_target.startswith("igw-") else ("--nat-gateway-id" if prev_target.startswith("nat-") else "--network-interface-id")
+                    cmd_restore = ["aws", "ec2", "create-route", f"--route-table-id={r_id}", "--destination-cidr-block=0.0.0.0/0", f"{target_flag}={prev_target}"]
+                    if active_profile:
+                        cmd_restore.append(f"--profile={active_profile}")
+                    res = subprocess.run(cmd_restore, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    if res.returncode == 0:
+                        print(f"  {GREEN}✓ Restored 0.0.0.0/0 -> {prev_target} in {r_id}{RESET}\n")
+                    else:
+                        print(f"  {YELLOW}⚠ Notice: Could not restore automatically ({res.stderr.strip()}). Run manually:{RESET}")
+                        print(f"    {' '.join(cmd_restore)}\n")
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        banner()
+        platform_name, _ = get_active_cloud_dir(interactive=False)
+        print(f"Active Platform: {CYAN}{platform_name.upper()}{RESET} (change via './ztgw configure')\n")
+        print("Usage: ./ztgw <command> [aws|gcp]\n")
+        print("Commands:")
+        print("  configure   Interactive setup wizard (Topology selection: Dedicated, Shared, Hub-and-Spoke)")
+        print("  plan        Run terraform plan [optional: aws|gcp]")
+        print("  apply       Provision ZTGW + consumer cloud plumbing in one shot [optional: aws|gcp]")
+        print("  destroy     Tear down consumer plumbing and deprovision ZTGW [optional: aws|gcp]")
+        print("  output      Show Terraform outputs [optional: aws|gcp]\n")
+        sys.exit(0)
+
+    cmd = sys.argv[1]
+    target_cloud = sys.argv[2] if len(sys.argv) > 2 else ""
+    if cmd == "configure":
+        configure_wizard()
+    elif cmd in ("plan", "apply", "destroy", "output"):
+        run_terraform(cmd, target_cloud=target_cloud)
+    else:
+        print(f"{RED}Unknown command: {cmd}. Run './ztgw help' for usage.{RESET}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
