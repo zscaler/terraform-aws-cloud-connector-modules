@@ -1,3 +1,9 @@
+## [Unreleased]
+
+ENHANCEMENTS:
+* new opt-in `conntrack_metrics_enabled` variable (`"False"` by default) in all Cloud Connector examples. When `"True"` it is passed to the appliance in userdata (`CONNTRACK_METRICS_ENABLED`) so the Cloud Connector publishes ENA conntrack/allowance metrics (conntrack_allowance_available, conntrack_allowance_exceeded) to the new `Zscaler/ConnTrackMetrics` CloudWatch namespace, for both ASG and standalone deployments. Existing `Zscaler/CloudConnectors` metrics are unchanged. Applies to new deployments only (ZTW-20931)
+* `terraform-zscc-iam-aws`: new `conntrack_metrics_enabled` bool variable (default `false`). `cloudwatch:PutMetricData` is allowed on the `Zscaler/ConnTrackMetrics` namespace only when it is `true`. Customers using `byo_iam` must add that namespace to their own policy
+
 ## [1.5.2] - (Sep 18, 2026)
 
 ENHANCEMENTS:

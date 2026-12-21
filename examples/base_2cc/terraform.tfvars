@@ -69,6 +69,10 @@
 ##       This setting is applied only for new deployments.
 #fips_enabled                              = "False"
 
+## Enable ENA conntrack/allowance CloudWatch metrics (published to the Zscaler/ConnTrackMetrics namespace). Supported values are "False" or "True".
+##       Disabled by default. This setting is applied only for new deployments.
+#conntrack_metrics_enabled                 = "False"
+
 ## 9. IPv4 CIDR configured with VPC creation. Workload, Public, and Cloud Connector Subnets will be created based off this prefix
 ##    /24 subnets are created assuming this cidr is a /16. You may need to edit cidr_block values for subnet creations if
 ##    desired for smaller or larger subnets. (Default: "10.1.0.0/16")
