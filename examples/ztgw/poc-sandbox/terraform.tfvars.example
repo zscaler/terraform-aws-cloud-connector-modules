@@ -1,0 +1,18 @@
+# ==============================================================================
+# Zscaler ZTGW on AWS — POC Sandbox Reference Configuration
+# ==============================================================================
+
+# Target AWS Region
+aws_region = "us-east-1"
+
+# The Endpoint Service Name from Zscaler (e.g. output from examples/ztgw/gateway-only)
+endpoint_service_name = "com.amazonaws.vpce.us-east-1.vpce-svc-0xxxxxxxxxxxxxxxxx"
+
+# Physical AZ ID containing Zscaler GWLB hardware (use1-az1, use1-az2)
+physical_az_id = "use1-az1"
+
+# Naming prefix for sandbox resources
+deploy_key = "ztgw-sandbox"
+
+# EC2 instance type for test workload
+instance_type = "t3.micro"
