@@ -4,19 +4,19 @@
 
 This deployment type is intended for brownfield/production purposes. By default, it will create 1 new VPC with 2 public subnets and 2 Cloud Connector private subnets; 1 IGW; 2 NAT Gateways; 2 Cloud Connector VMs (2 per subnet/AZ) routing to the NAT Gateway in their same AZ; generates local key pair .pem file for ssh access; BYO ability to use existing resources (VPC, subnets, IGW, NAT Gateways), and toggle ZPA/R53 and Lambda HA failover features; generates local key pair .pem file for ssh access; Gateway Load Balancer auto registers service IPs to target group with health checks; VPC Endpoint Service; 2 GWLB Endpoints (1 in each Cloud Connector subnet)<br>
 
-*** For production deployments and better scaling/resliency, we highly advise leveraging Gateway Load Balancer (GWLB) rather than HA with Lambda failover. You can refer to deployment type "cc_gwlb" for this reference architecture.
+*** For production deployments and better scaling/resiliency, we highly advise leveraging Gateway Load Balancer (GWLB) rather than HA with Lambda failover. You can refer to deployment type "cc_gwlb" for this reference architecture.
 
 ## How to deploy:
 
 ### Option 1 (guided):
 Optional - First edit examples/cc_ha/terraform.tfvars with any "byo" variable values that already exist in your environment and save the file.
-From the examples directory, run the zsec bash script that walks to all required inputs.
+From the examples directory, run the zsec bash script that walks you through all required inputs.
 - ./zsec up
 - enter "brownfield"
 - enter "cc_ha"
 - follow the remainder of the authentication and configuration input prompts.
 - script will detect client operating system and download/run a specific version of terraform in a temporary bin directory
-- inputs will be validated and terraform init/apply will automatically exectute.
+- inputs will be validated and terraform init/apply will automatically execute.
 - verify all resources that will be created/modified and enter "yes" to confirm
 
 ### Option 2 (manual):
@@ -29,7 +29,7 @@ From cc_ha directory execute:
 ## How to destroy:
 
 ### Option 1 (guided):
-From the examples directory, run the zsec bash script that walks to all required inputs.
+From the examples directory, run the zsec bash script that walks you through all required inputs.
 - ./zsec destroy
 
 ### Option 2 (manual):

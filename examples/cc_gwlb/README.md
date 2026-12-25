@@ -6,13 +6,13 @@ This deployment type is intended for brownfield/production purposes. By default,
 
 ### Option 1 (guided):
 Optional - First edit examples/cc_gwlb/terraform.tfvars with any "byo" variable values that already exist in your environment and save the file.
-From the examples directory, run the zsec bash script that walks to all required inputs.
+From the examples directory, run the zsec bash script that walks you through all required inputs.
 - ./zsec up
 - enter "brownfield"
 - enter "cc_gwlb"
 - follow the remainder of the authentication and configuration input prompts.
 - script will detect client operating system and download/run a specific version of terraform in a temporary bin directory
-- inputs will be validated and terraform init/apply will automatically exectute.
+- inputs will be validated and terraform init/apply will automatically execute.
 - verify all resources that will be created/modified and enter "yes" to confirm
 
 ### Option 2 (manual):
@@ -25,7 +25,7 @@ From cc_gwlb directory execute:
 ## How to destroy:
 
 ### Option 1 (guided):
-From the examples directory, run the zsec bash script that walks to all required inputs.
+From the examples directory, run the zsec bash script that walks you through all required inputs.
 - ./zsec destroy
 
 ### Option 2 (manual):
@@ -89,7 +89,7 @@ From cc_gwlb directory execute:
 | <a name="input_ami_id"></a> [ami\_id](#input\_ami\_id) | AMI ID(s) to be used for deploying Cloud Connector appliances. Ideally all VMs should be on the same AMI ID as templates always pull the latest from AWS Marketplace. This variable is provided if a customer desires to override/retain an old ami for existing deployments rather than upgrading and forcing a replacement. It is also inputted as a list to facilitate if a customer desired to manually upgrade select CCs deployed based on the cc\_count index | `list(string)` | <pre>[<br/>  ""<br/>]</pre> | no |
 | <a name="input_aws_region"></a> [aws\_region](#input\_aws\_region) | The AWS region. | `string` | `"us-west-2"` | no |
 | <a name="input_az_count"></a> [az\_count](#input\_az\_count) | Default number of subnets to create based on availability zone | `number` | `2` | no |
-| <a name="input_byo_endpoint_service_name"></a> [byo\_endpoint\_service\_name](#input\_byo\_endpoint\_service\_name) | Exising GWLB Endpoint Service name to associate GWLB Endpoints to. Example string format:  "com.amazonaws.vpce.<region>.<service id>" | `string` | `null` | no |
+| <a name="input_byo_endpoint_service_name"></a> [byo\_endpoint\_service\_name](#input\_byo\_endpoint\_service\_name) | Existing GWLB Endpoint Service name to associate GWLB Endpoints to. Example string format:  "com.amazonaws.vpce.<region>.<service id>" | `string` | `null` | no |
 | <a name="input_byo_iam"></a> [byo\_iam](#input\_byo\_iam) | Bring your own IAM Instance Profile for Cloud Connector | `bool` | `false` | no |
 | <a name="input_byo_iam_instance_profile_id"></a> [byo\_iam\_instance\_profile\_id](#input\_byo\_iam\_instance\_profile\_id) | IAM Instance Profile ID for Cloud Connector association | `list(string)` | `null` | no |
 | <a name="input_byo_igw"></a> [byo\_igw](#input\_byo\_igw) | Bring your own AWS VPC for Cloud Connector | `bool` | `false` | no |
