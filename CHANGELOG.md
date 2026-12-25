@@ -1,3 +1,8 @@
+## [1.5.3] - (Unreleased)
+
+SECURITY:
+* fix: new ASG Lambda version [v1.0.7.1](modules/terraform-zscc-asg-lambda-aws/zscaler_cc_lambda_service.zip) pinning `certifi` to 2026.10.18 so the packaged CA bundle no longer trusts the distrusted AAA Certificate Services and eMudhra emSign root CAs (ZTW-22273)
+
 ## [1.5.2] - (Sep 18, 2026)
 
 ENHANCEMENTS:
