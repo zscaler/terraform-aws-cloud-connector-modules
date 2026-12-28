@@ -425,7 +425,7 @@ variable "cc_route_table_enabled" {
 
 variable "byo_endpoint_service_name" {
   type        = string
-  description = "Exising GWLB Endpoint Service name to associate GWLB Endpoints to. Example string format:  \"com.amazonaws.vpce.<region>.<service id>\""
+  description = "Existing GWLB Endpoint Service name to associate GWLB Endpoints to. Example string format:  \"com.amazonaws.vpce.<region>.<service id>\""
   default     = null
 }
 

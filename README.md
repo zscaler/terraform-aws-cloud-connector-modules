@@ -43,7 +43,7 @@ version 0.13.7 should be generally supported.
 8.  Zscaler Cloud Connector Credentials (api key, username, password) are stored in AWS Secrets Manager
 
 ### **Terraform client requirements**
-9. If executing Terraform via the "zsec" wrapper bash script, it is advised that you run from a MacOS or Linux workstation. Minimum installed application requirements to successfully from the script are:
+9. If executing Terraform via the "zsec" wrapper bash script, it is advised that you run from a MacOS or Linux workstation. Minimum installed application requirements to successfully run the script are:
 - AWS CLI (to generate temporary session token if required)
 - bash
 - curl

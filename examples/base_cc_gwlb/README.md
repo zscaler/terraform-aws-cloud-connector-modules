@@ -66,14 +66,14 @@ Spoke Workload → TGW → Hub TGW-Attach Subnet → GWLB Endpoint → GWLB → 
 ## How to deploy:
 
 ### Option 1 (guided):
-From the examples directory, run the zsec bash script that walks to all required inputs.
+From the examples directory, run the zsec bash script that walks you through all required inputs.
 - ./zsec up
 - enter "greenfield"
 - For standard GWLB: select option **3** ("Deploy multiple Cloud Connectors + Gateway Load Balancer in a new VPC")
 - For TGW Hub-and-Spoke: select option **7** ("Deploy multiple Cloud Connectors + Gateway Load Balancer + Transit Gateway Hub and Spoke in a new VPC")
 - follow the remainder of the authentication and configuration input prompts.
 - script will detect client operating system and download/run a specific version of terraform in a temporary bin directory
-- inputs will be validated and terraform init/apply will automatically exectute.
+- inputs will be validated and terraform init/apply will automatically execute.
 - verify all resources that will be created/modified and enter "yes" to confirm
 
 ### Option 2 (manual):
@@ -88,7 +88,7 @@ From base_cc_gwlb directory execute:
 ## How to destroy:
 
 ### Option 1 (guided):
-From the examples directory, run the zsec bash script that walks to all required inputs.
+From the examples directory, run the zsec bash script that walks you through all required inputs.
 - ./zsec destroy
 
 ### Option 2 (manual):

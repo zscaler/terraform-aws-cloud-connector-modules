@@ -64,7 +64,7 @@
 #zonal_asg_enabled                          = true
 
 ## 10. The minimum number of Cloud Connectors to maintain in an Autoscaling group. (Default: 2)
-##    Recommendation is to maintain HA/Zonal resliency so for example if az_count = 2 and cross_zone_lb_enabled is false the minimum number of CCs you would want for a
+##    Recommendation is to maintain HA/Zonal resiliency so for example if az_count = 2 and cross_zone_lb_enabled is false the minimum number of CCs you would want for a
 ##    production deployment would be 4
 
 #min_size                                   = 2

@@ -17,7 +17,7 @@
 8. Zscaler Cloud Connector Credentials (api key, username, password) are stored in AWS Secrets Manager
 
 ### **Terraform client requirements**
-9. If executing Terraform via the "zsec" wrapper bash script, it is advised that you run from a MacOS or Linux workstation. Minimum installed application requirements to successfully from the script are:
+9. If executing Terraform via the "zsec" wrapper bash script, it is advised that you run from a MacOS or Linux workstation. Minimum installed application requirements to successfully run the script are:
 - AWS CLI (to generate temporary session token if required)
 - bash
 - curl
@@ -45,7 +45,7 @@ Optional: Edit the terraform.tfvars file under your desired deployment type (ie:
 - enter <desired deployment type>
 - follow prompts for any additional configuration inputs. *keep in mind, any modifications done to terraform.tfvars first will override any inputs from the zsec script*
 - script will detect client operating system and download/run a specific version of terraform in a temporary bin directory
-- inputs will be validated and terraform init/apply will automatically exectute.
+- inputs will be validated and terraform init/apply will automatically execute.
 - verify all resources that will be created/modified and enter "yes" to confirm
 ```
 
@@ -67,7 +67,7 @@ base_cc_gwlb_asg_zpa: Everything from base_cc_gwlb_asg + Creates 2 Route 53 subn
 
 **2. Prod/Brownfield Deployments**
 
-(These templates would be most applicable for production deployments and have more customization options than a "base" deployments). They also do not include a bastion or workload hosts deployed.
+(These templates would be most applicable for production deployments and have more customization options than a "base" deployment). They also do not include a bastion or workload hosts deployed.
 
 ```
 bash
@@ -78,7 +78,7 @@ Optional: Edit the terraform.tfvars file under your desired deployment type (ie:
 - enter <desired deployment type>
 - follow prompts for any additional configuration inputs. *keep in mind, any modifications done to terraform.tfvars first will override any inputs from the zsec script*
 - script will detect client operating system and download/run a specific version of terraform in a temporary bin directory
-- inputs will be validated and terraform init/apply will automatically exectute.
+- inputs will be validated and terraform init/apply will automatically execute.
 - verify all resources that will be created/modified and enter "yes" to confirm
 ```
 

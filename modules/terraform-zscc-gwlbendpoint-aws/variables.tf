@@ -17,7 +17,7 @@ variable "vpc_id" {
 
 variable "subnet_ids" {
   type        = list(string)
-  description = "List of Subnet ID to create GLWB Endpoints in"
+  description = "List of Subnet ID to create GWLB Endpoints in"
 }
 
 variable "global_tags" {
@@ -45,6 +45,6 @@ variable "allowed_principals" {
 
 variable "byo_endpoint_service_name" {
   type        = string
-  description = "Exising GWLB Endpoint Service name to associate GWLB Endpoints to. Example string format:  \"com.amazonaws.vpce.<region>.<service id>\""
+  description = "Existing GWLB Endpoint Service name to associate GWLB Endpoints to. Example string format:  \"com.amazonaws.vpce.<region>.<service id>\""
   default     = null
 }

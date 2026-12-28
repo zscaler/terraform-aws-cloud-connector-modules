@@ -4,7 +4,7 @@ This module creates Route 53 Resolver Rules and Endpoints for utilization with D
 
 ## Considerations
 
-This module can create multiple Route 53 Outbound Endpoints and Resolver Rules associated with only a single VPC. For, multiple VPC associations, you may need to modify the terraform-zscc-route53-aws module, duplicate the resource "aws_route53_resolver_rule_association" "r53_rule_association_to_cc" and enter additional VPC IDs.
+This module can create multiple Route 53 Outbound Endpoints and Resolver Rules associated with only a single VPC. For multiple VPC associations, you may need to modify the terraform-zscc-route53-aws module, duplicate the resource "aws_route53_resolver_rule_association" "r53_rule_association_to_cc" and enter additional VPC IDs.
 
 <!-- BEGINNING OF PRE-COMMIT-TERRAFORM DOCS HOOK -->
 ## Requirements

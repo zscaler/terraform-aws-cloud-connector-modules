@@ -6,13 +6,13 @@ This deployment type is just for greenfield/POV reference and/or spoke workload 
 ## How to deploy:
 
 ### Option 1 (guided):
-From the examples directory, run the zsec bash script that walks to all required inputs.
+From the examples directory, run the zsec bash script that walks you through all required inputs.
 - ./zsec up
 - enter "greenfield"
 - enter "base"
 - follow the remainder of the authentication and configuration input prompts.
 - script will detect client operating system and download/run a specific version of terraform in a temporary bin directory
-- inputs will be validated and terraform init/apply will automatically exectute.
+- inputs will be validated and terraform init/apply will automatically execute.
 - verify all resources that will be created/modified and enter "yes" to confirm
 
 ### Option 2 (manual):
@@ -25,7 +25,7 @@ From base directory execute:
 ## How to destroy:
 
 ### Option 1 (guided):
-From the examples directory, run the zsec bash script that walks to all required inputs.
+From the examples directory, run the zsec bash script that walks you through all required inputs.
 - ./zsec destroy
 
 ### Option 2 (manual):
