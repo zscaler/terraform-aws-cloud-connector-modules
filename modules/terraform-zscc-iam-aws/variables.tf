@@ -66,3 +66,9 @@ variable "iam_tags_condition" {
   description = "Optional - customizable conditions map to be used with IAM policies such as KeyTag validation"
   default     = {}
 }
+
+variable "conntrack_metrics_enabled" {
+  type        = bool
+  description = "Optional - set to true to allow Cloud Connectors to publish ENA conntrack/allowance metrics to the Zscaler/ConnTrackMetrics CloudWatch namespace. Must match the conntrack_metrics_enabled userdata flag. Default false"
+  default     = false
+}

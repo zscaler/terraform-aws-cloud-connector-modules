@@ -69,6 +69,10 @@
 ##       This setting is applied only for new deployments.
 #fips_enabled                              = "False"
 
+## Enable ENA conntrack/allowance CloudWatch metrics (published to the Zscaler/ConnTrackMetrics namespace). Supported values are "False" or "True".
+##       Disabled by default. This setting is applied only for new deployments.
+#conntrack_metrics_enabled                 = "False"
+
 ## 9. The number of Cloud Connector Subnets to create in sequential availability zones. Available input range 1-3 (Default: 2)
 ##    **** NOTE - This value will be ignored if byo_vpc / byo_subnets
 

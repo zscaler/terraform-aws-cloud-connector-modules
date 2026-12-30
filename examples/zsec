@@ -837,6 +837,25 @@ first_run="yes"
             esac
         done
 
+        while true; do
+            read -r -p "${CYAN}Enable ENA conntrack CloudWatch metrics (published to the Zscaler/ConnTrackMetrics namespace) for this Cloud Connector deployment? (yes/no) [Default=no]: ${RESET}" conntrack_response
+            case ${conntrack_response:-no} in
+            yes|y )
+                echo "ENA conntrack metrics will be ${GREEN}enabled${RESET}"
+                echo "export TF_VAR_conntrack_metrics_enabled='True'" >> .zsecrc
+            break
+            ;;
+            no|n )
+                echo "ENA conntrack metrics will be ${GREEN}disabled${RESET}"
+                echo "export TF_VAR_conntrack_metrics_enabled='False'" >> .zsecrc
+            break
+            ;;
+            *)
+                echo "${RED}Invalid response. Please enter yes or no${RESET}"
+            ;;
+            esac
+        done
+
         cc_count_default=2
         if [[ "$dtype" == "base_1"* ]]; then
             echo "${GREEN}${dtype} will deploy one Cloud Connector in ${aws_region}${RESET}"  

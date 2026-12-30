@@ -44,6 +44,7 @@ Optional: Edit the terraform.tfvars file under your desired deployment type (ie:
 - enter "greenfield"
 - enter <desired deployment type>
 - follow prompts for any additional configuration inputs. *keep in mind, any modifications done to terraform.tfvars first will override any inputs from the zsec script*
+- optional: zsec asks whether to enable ENA conntrack CloudWatch metrics (published to the `Zscaler/ConnTrackMetrics` namespace). The default is no. This maps to the `conntrack_metrics_enabled` variable and applies to new deployments only
 - script will detect client operating system and download/run a specific version of terraform in a temporary bin directory
 - inputs will be validated and terraform init/apply will automatically exectute.
 - verify all resources that will be created/modified and enter "yes" to confirm
@@ -77,6 +78,7 @@ Optional: Edit the terraform.tfvars file under your desired deployment type (ie:
 - enter "brownfield"
 - enter <desired deployment type>
 - follow prompts for any additional configuration inputs. *keep in mind, any modifications done to terraform.tfvars first will override any inputs from the zsec script*
+- optional: zsec asks whether to enable ENA conntrack CloudWatch metrics (published to the `Zscaler/ConnTrackMetrics` namespace). The default is no. This maps to the `conntrack_metrics_enabled` variable and applies to new deployments only
 - script will detect client operating system and download/run a specific version of terraform in a temporary bin directory
 - inputs will be validated and terraform init/apply will automatically exectute.
 - verify all resources that will be created/modified and enter "yes" to confirm

@@ -108,6 +108,7 @@ CC_URL=${var.cc_vm_prov_url}
 SECRET_NAME=${var.secret_name}
 HTTP_PROBE_PORT=${var.http_probe_port}
 FIPS_ENABLED=${var.fips_enabled}
+CONNTRACK_METRICS_ENABLED=${var.conntrack_metrics_enabled}
 USERDATA
 }
 
@@ -175,6 +176,8 @@ module "cc_iam" {
   global_tags        = local.global_tags
   secret_name        = var.secret_name
   cloud_tags_enabled = var.cloud_tags_enabled
+
+  conntrack_metrics_enabled = var.conntrack_metrics_enabled == "True"
 }
 
 

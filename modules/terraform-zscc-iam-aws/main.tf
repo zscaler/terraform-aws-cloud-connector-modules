@@ -144,11 +144,13 @@ data "aws_iam_policy_document" "cc_metrics_policy_document" {
       "cloudwatch:PutMetricData"
     ]
     resources = ["*"]
-    #Restrict cloudwatch metrics posting only to fixed Zscaler/CloudConnectors namespace
+    #Restrict cloudwatch metrics posting only to fixed Zscaler namespaces:
+    # - Zscaler/CloudConnectors: autoscaling metrics (queried by the ASG lambda)
+    # - Zscaler/ConnTrackMetrics: ENA conntrack/allowance health metrics (ASG and non-ASG). Only allowed when var.conntrack_metrics_enabled is true
     condition {
       test     = "StringEquals"
       variable = "cloudwatch:namespace"
-      values   = ["Zscaler/CloudConnectors"]
+      values   = var.conntrack_metrics_enabled ? ["Zscaler/CloudConnectors", "Zscaler/ConnTrackMetrics"] : ["Zscaler/CloudConnectors"]
     }
   }
 
